@@ -278,18 +278,28 @@
     left: 0;
     width: 100vw;
     height: 100vh;
+    height: 100dvh;
     background: rgba(0, 0, 0, 0.5);
     display: flex;
     align-items: center;
+    align-items: safe center;
     justify-content: center;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
+    padding: 16px;
     z-index: 10000;
 }
 
-.nd-downloader-modal {
+.nd-downloader-modal-backdrop > .nd-downloader-modal {
+    display: flex;
+    flex-direction: column;
     background: var(--color-main-background, #fff);
     border-radius: 12px;
     width: 90%;
     max-width: 560px;
+    max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
     overflow: hidden;
 }
@@ -300,6 +310,11 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+}
+
+.nd-downloader-modal-backdrop > .nd-downloader-modal > .modal-header,
+.nd-downloader-modal-backdrop > .nd-downloader-modal > .modal-footer {
+    flex: 0 0 auto;
 }
 
 .modal-header h3 {
@@ -317,6 +332,13 @@
 
 .modal-body {
     padding: 20px 24px;
+}
+
+.nd-downloader-modal-backdrop > .nd-downloader-modal > .modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
 }
 
 .form-group {
@@ -405,4 +427,246 @@
 
 .hidden {
     display: none !important;
+}
+
+.toolbar-left,
+.toolbar-right,
+.task-badges,
+.nd-downloader-test-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.task-card-header {
+    gap: 12px;
+}
+
+.task-title {
+    min-width: 0;
+}
+
+.task-badges {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+}
+
+.task-downloader-badge,
+.task-seeding-badge {
+    padding: 3px 9px;
+    border-radius: 12px;
+    background: var(--color-background-hover, #eef1f4);
+    color: var(--color-text-maxcontrast, #555);
+    font-size: 0.8em;
+    font-weight: 600;
+}
+
+.task-seeding-badge {
+    background: #e3f2fd;
+    color: #075985;
+}
+
+.badge-submitting,
+.badge-metadata,
+.badge-checking,
+.badge-moving,
+.badge-offline,
+.badge-missing,
+.badge-legacy,
+.badge-unknown {
+    background: #e2e3e5;
+    color: #383d41;
+}
+
+.badge-error {
+    background: #f8d7da;
+    color: #721c24;
+}
+
+.task-progress-fill.indeterminate {
+    width: 38% !important;
+    animation: nd-downloader-progress 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes nd-downloader-progress {
+    from { transform: translateX(0); }
+    to { transform: translateX(160%); }
+}
+
+.task-card-meta {
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.task-transfer-stats {
+    min-width: 180px;
+    overflow-wrap: anywhere;
+}
+
+.task-import-state {
+    width: 100%;
+    font-size: 0.88em;
+}
+
+.import-imported { color: #16803c; }
+.import-pending,
+.import-importing { color: #8a6200; }
+.import-failed { color: #b42318; }
+
+.task-btn.primary {
+    color: var(--color-primary-element, #0082c9);
+    border-color: var(--color-primary-element, #0082c9);
+    text-decoration: none;
+}
+
+.task-btn:disabled,
+#btn-submit-add:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.nd-downloader-settings-backends {
+    display: grid;
+    gap: 10px;
+    margin: 12px 0;
+}
+
+.nd-downloader-settings-card {
+    display: grid;
+    grid-template-columns: minmax(100px, 1fr) auto;
+    gap: 6px 12px;
+    padding: 12px;
+    border: 1px solid var(--color-border, #ddd);
+    border-radius: 8px;
+}
+
+.nd-downloader-settings-state {
+    color: var(--color-text-maxcontrast, #666);
+}
+
+.nd-downloader-settings-endpoint {
+    grid-column: 1 / -1;
+    color: var(--color-text-maxcontrast, #777);
+    overflow-wrap: anywhere;
+    font-size: 0.9em;
+}
+
+.nd-downloader-test-controls {
+    flex-wrap: wrap;
+    margin-top: 14px;
+}
+
+.nd-downloader-test-controls select {
+    min-width: 180px;
+    flex: 1;
+}
+
+.nd-downloader-test-result.test-success { color: #16803c; }
+.nd-downloader-test-result.test-error { color: #b42318; }
+
+.nd-downloader-dropzone {
+    border: 1px dashed var(--color-border, #aaa);
+    border-radius: 6px;
+    padding: 12px;
+    text-align: center;
+    color: var(--color-text-maxcontrast, #666);
+}
+
+.nd-downloader-dropzone.dragover {
+    border-color: var(--color-primary-element, #0082c9);
+    background: var(--color-background-hover, #f3f8fb);
+}
+
+@media (max-width: 900px) {
+    .nd-downloader-toolbar,
+    .toolbar-left,
+    .toolbar-right {
+        flex-wrap: wrap;
+    }
+
+    .nd-downloader-content {
+        padding: 16px;
+    }
+
+    .task-card-header {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+
+    .task-card-meta {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+}
+
+#nddownloader-admin-settings-content {
+    max-width: 760px;
+}
+
+.nddownloader-admin-globals,
+.nddownloader-admin-security,
+.nddownloader-admin-backend {
+    margin: 18px 0;
+    padding: 16px;
+    border: 1px solid var(--color-border, #ddd);
+    border-radius: 8px;
+}
+
+.nddownloader-admin-globals,
+.nddownloader-admin-security,
+.nddownloader-admin-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.nddownloader-admin-backend h3,
+.nddownloader-admin-backend > .hint,
+.nddownloader-admin-security h3 {
+    grid-column: 1 / -1;
+    margin-top: 0;
+}
+
+.nddownloader-admin-backend > .hint {
+    color: var(--color-text-maxcontrast, #777);
+}
+
+#nddownloader-admin-settings-content label {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+#nddownloader-admin-settings-content .nddownloader-admin-check {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+}
+
+#nddownloader-admin-settings-content input:not([type="checkbox"]),
+#nddownloader-admin-settings-content select {
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+.nddownloader-admin-backend-actions,
+.nddownloader-admin-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 12px;
+}
+
+.nddownloader-admin-success { color: #16803c; }
+.nddownloader-admin-error { color: #b42318; }
+.nddownloader-admin-test-result { font-size: 13px; }
+
+@media (max-width: 700px) {
+    .nddownloader-admin-globals,
+    .nddownloader-admin-security,
+    .nddownloader-admin-grid {
+        grid-template-columns: 1fr;
+    }
 }

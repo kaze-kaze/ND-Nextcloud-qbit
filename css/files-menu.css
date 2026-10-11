@@ -437,6 +437,154 @@
     border-left: 4px solid #ef4444;
 }
 
+.nd-downloader-modal .hidden {
+    display: none !important;
+}
+
+.nd-downloader-modal select,
+.nd-downloader-modal input[type="text"],
+.nd-downloader-modal input[type="url"],
+.nd-downloader-modal input[type="password"],
+.nd-downloader-modal input[type="number"],
+.nd-downloader-modal input[type="file"] {
+    width: 100%;
+    min-height: 40px;
+    box-sizing: border-box;
+    padding: 9px 11px;
+    color: var(--color-main-text, #fff);
+    background: var(--color-main-background, #111418);
+    border: 1px solid var(--color-border, #333842);
+    border-radius: 8px;
+}
+
+.nd-downloader-modal select:disabled,
+.nd-downloader-modal button:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.nd-downloader-settings-backends {
+    display: grid;
+    gap: 10px;
+    margin: 12px 0;
+}
+
+.nd-downloader-settings-card {
+    display: grid;
+    grid-template-columns: minmax(100px, 1fr) auto;
+    gap: 6px 12px;
+    padding: 12px;
+    border: 1px solid var(--color-border, #333842);
+    border-radius: 8px;
+}
+
+.nd-downloader-settings-state {
+    color: var(--color-text-maxcontrast, #aaa);
+    font-size: 12px;
+}
+
+.nd-downloader-settings-endpoint {
+    grid-column: 1 / -1;
+    overflow-wrap: anywhere;
+    color: var(--color-text-maxcontrast, #888);
+    font-size: 12px;
+}
+
+.nd-downloader-test-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.nd-downloader-test-controls select {
+    flex: 1;
+    min-width: 0;
+}
+
+.nd-downloader-test-result,
+#nd-downloader-settings-status {
+    margin-top: 10px;
+    font-size: 13px;
+}
+
+.nd-downloader-test-result.test-success { color: #4ade80; }
+.nd-downloader-test-result.test-error { color: #f87171; }
+
+.nd-downloader-task-badges {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+}
+
+.nd-downloader-task-backend {
+    padding: 2px 7px;
+    border: 1px solid var(--color-border, #3a424e);
+    border-radius: 20px;
+    color: var(--color-text-maxcontrast, #aaa);
+    font-size: 10px;
+    font-weight: 600;
+}
+
+.nd-downloader-task-import {
+    margin-bottom: 7px;
+    font-size: 11px;
+    overflow-wrap: anywhere;
+}
+
+.nd-downloader-task-import.import-imported { color: #4ade80; }
+.nd-downloader-task-import.import-pending,
+.nd-downloader-task-import.import-importing { color: #fbbf24; }
+.nd-downloader-task-import.import-failed { color: #f87171; }
+
+.nd-downloader-task-status-note {
+    margin: 6px 0;
+    padding: 7px 9px;
+    border-left: 3px solid var(--color-warning, #f0ad4e);
+    border-radius: 4px;
+    background: var(--color-background-hover, rgba(255, 255, 255, 0.04));
+    color: var(--color-text-maxcontrast, #aaa);
+    font-size: 11px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.nd-downloader-progress-bar-fill.indeterminate {
+    width: 38% !important;
+    animation: nd-downloader-progress 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes nd-downloader-progress {
+    from { transform: translateX(0); }
+    to { transform: translateX(160%); }
+}
+
+.nd-downloader-task-actions {
+    flex-wrap: wrap;
+}
+
+.nd-downloader-mini-btn-open {
+    text-decoration: none;
+}
+
+@media (max-width: 600px) {
+    .nd-downloader-modal {
+        width: calc(100% - 20px);
+        max-height: calc(100vh - 20px);
+    }
+
+    .nd-downloader-modal-body {
+        max-height: calc(100vh - 145px);
+    }
+
+    .nd-downloader-task-card-header,
+    .nd-downloader-task-meta,
+    .nd-downloader-test-controls {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+}
+
 @keyframes ndDownloaderFadeIn {
     from { opacity: 0; }
     to { opacity: 1; }

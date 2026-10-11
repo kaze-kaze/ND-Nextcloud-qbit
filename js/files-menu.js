@@ -1,1005 +1,847 @@
 /**
  * ND Downloader - Nextcloud Files Integration
- * Adds shortcut to "+ New" menu, drag & drop link support, and inline downloader dialog with settings.
+ * Adds a shortcut to the Files "+ New" menu, drag and drop support, and an inline downloader dialog.
  */
-
 (function () {
     'use strict';
 
-    const ND_SVG_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M12 2v9M8 7l4 4 4-4"/>
-        <text x="12" y="20.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="8" font-weight="900" text-anchor="middle" fill="currentColor" stroke="none">ND</text>
-        <path d="M4 14v5a2 2 0 0 0 2 2h1m10 0h1a2 2 0 0 0 2-2v-5"/>
-    </svg>`;
-
-    let activeTaskId = null;
+    const MAX_TORRENT_BYTES = 5 * 1024 * 1024;
+    const ACTIVE_STATUSES = new Set(['submitting', 'metadata', 'downloading', 'queued', 'checking', 'moving']);
+    const ND_SVG_ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v9M8 7l4 4 4-4"/><text x="12" y="20.5" font-family="sans-serif" font-size="8" font-weight="900" text-anchor="middle" fill="currentColor" stroke="none">ND</text><path d="M4 14v5a2 2 0 0 0 2 2h1m10 0h1a2 2 0 0 0 2-2v-5"/></svg>';
     let pollInterval = null;
+    let settingsData = null;
+    let activeTaskId = null;
+    let selectedTorrentFile = null;
+    let downloaderSelectedByUser = false;
+    let selectedDownloaderId = '';
+    let taskBaselineLoaded = false;
+    let newFileMenuRegistered = false;
+    const importStates = new Map();
+    const renderedTaskIds = new Set();
+    const pendingDeleteTaskIds = new Set();
+    const deleteRequestsInFlight = new Set();
 
-    /**
-     * Helper to get currently viewed directory in Nextcloud Files.
-     */
     function getCurrentFolder() {
         try {
-            // Check query param (?dir=/folder)
             const params = new URLSearchParams(window.location.search);
             const queryDir = params.get('dir');
-            if (queryDir) {
-                return queryDir.replace(/^\/+|\/+$/g, '');
-            }
-
-            // Check URL hash (#/folder)
+            if (queryDir) return queryDir.replace(/^\/+|\/+$/g, '');
             const hash = window.location.hash;
             if (hash && hash.length > 1) {
                 const cleanHash = hash.replace(/^#\/?/, '').split('?')[0];
-                if (cleanHash && !cleanHash.startsWith('all-files')) {
-                    return decodeURIComponent(cleanHash);
-                }
+                if (cleanHash && !cleanHash.startsWith('all-files')) return decodeURIComponent(cleanHash);
             }
-
-            // Check Nextcloud Files global app state
-            if (window.OCA?.Files?.App?.fileList?.getCurrentDir) {
-                const dir = window.OCA.Files.App.fileList.getCurrentDir();
-                if (dir && dir !== '/') {
-                    return dir.replace(/^\/+|\/+$/g, '');
-                }
+            const fileList = window.OCA?.Files?.App?.fileList;
+            if (fileList && typeof fileList.getCurrentDir === 'function') {
+                const dir = fileList.getCurrentDir();
+                if (dir && dir !== '/') return dir.replace(/^\/+|\/+$/g, '');
             }
-
-            // Check breadcrumb elements in DOM
-            const breadcrumbEl = document.querySelector('.files-list__breadcrumbs [aria-current="page"]');
-            if (breadcrumbEl && breadcrumbEl.textContent) {
-                const name = breadcrumbEl.textContent.trim();
-                if (name && name !== 'All files' && name !== 'Home') {
-                    return name;
-                }
+            const breadcrumb = document.querySelector('.files-list__breadcrumbs [aria-current="page"]');
+            if (breadcrumb && breadcrumb.textContent) {
+                const name = breadcrumb.textContent.trim();
+                if (name && name !== 'All files' && name !== 'Home') return name;
             }
-        } catch (e) {
-            console.debug('[ND Downloader] Error reading current directory:', e);
+        } catch (error) {
+            console.debug('[ND Downloader] Could not read the current Files directory:', error);
         }
         return '';
     }
 
-    /**
-     * Formats bytes to human-readable size.
-     */
-    function formatBytes(bytes) {
-        if (!bytes || bytes === 0) return '0 B';
-        const k = 1024;
-        const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
-        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-    }
-
-    /**
-     * Formats speed in bytes/sec.
-     */
-    function formatSpeed(bytesPerSec) {
-        return formatBytes(bytesPerSec) + '/s';
-    }
-
-    /**
-     * Helper to get request token reliably across Nextcloud versions.
-     */
     function getRequestToken() {
         return window.oc_requesttoken || (window.OC && window.OC.requestToken) || document.head?.dataset?.requesttoken || '';
     }
 
-    /**
-     * Resolves app route URLs dynamically using OC.generateUrl.
-     */
     function getApiUrl(endpoint) {
-        if (window.OC && typeof window.OC.generateUrl === 'function') {
-            return window.OC.generateUrl(`/apps/nddownloader${endpoint}`);
-        }
-        return `/apps/nddownloader${endpoint}`;
+        return window.OC && typeof window.OC.generateUrl === 'function'
+            ? window.OC.generateUrl('/apps/nddownloader' + endpoint)
+            : '/apps/nddownloader' + endpoint;
     }
 
-    /**
-     * Formats remaining time in seconds to human-readable string (hours, minutes, seconds).
-     */
+    async function requestJson(url, options, timeoutMs) {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), timeoutMs || 10000);
+        const headers = Object.assign({ requesttoken: getRequestToken() }, (options && options.headers) || {});
+        try {
+            const response = await fetch(url, Object.assign({}, options || {}, { headers: headers, signal: controller.signal }));
+            const raw = await response.text();
+            let data;
+            try {
+                data = JSON.parse(raw);
+            } catch (_) {
+                data = { success: false, error: raw || ('HTTP ' + response.status + ': Invalid server response') };
+            }
+            if (!response.ok && data.success !== false) {
+                data.success = false;
+                data.error = data.error || ('HTTP ' + response.status);
+            }
+            return data;
+        } catch (error) {
+            if (error.name === 'AbortError') throw new Error('Request timed out');
+            throw error;
+        } finally {
+            window.clearTimeout(timer);
+        }
+    }
+
+    function formatBytes(bytes) {
+        const amount = Number(bytes) || 0;
+        if (amount <= 0) return '0 B';
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        const index = Math.min(Math.floor(Math.log(amount) / Math.log(1024)), units.length - 1);
+        return parseFloat((amount / Math.pow(1024, index)).toFixed(2)) + ' ' + units[index];
+    }
+
+    function formatSpeed(bytesPerSec) {
+        return formatBytes(bytesPerSec) + '/s';
+    }
+
     function formatEta(seconds) {
-        if (!seconds || seconds <= 0 || !isFinite(seconds)) return '';
-        const totalSec = Math.round(seconds);
-        const h = Math.floor(totalSec / 3600);
-        const m = Math.floor((totalSec % 3600) / 60);
-        const s = totalSec % 60;
-
-        if (h > 0) {
-            return `ETA: ${h}h ${m}m ${s}s`;
-        }
-        if (m > 0) {
-            return `ETA: ${m}m ${s}s`;
-        }
-        return `ETA: ${s}s`;
+        const value = Number(seconds);
+        if (!Number.isFinite(value) || value <= 0) return '';
+        const total = Math.round(value);
+        const hours = Math.floor(total / 3600);
+        const minutes = Math.floor((total % 3600) / 60);
+        const secs = total % 60;
+        if (hours) return 'ETA: ' + hours + 'h ' + minutes + 'm ' + secs + 's';
+        if (minutes) return 'ETA: ' + minutes + 'm ' + secs + 's';
+        return 'ETA: ' + secs + 's';
     }
 
-    /**
-     * Escapes HTML entities to prevent XSS.
-     */
-    function escapeHtml(str) {
-        if (str == null) return '';
-        return String(str)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#039;');
-    }
-
-    /**
-     * Shows a toast notification.
-     */
-    function showToast(message, type = 'info') {
+    function showToast(message, type) {
+        if (window.OC?.Notification?.showTemporary) {
+            window.OC.Notification.showTemporary(message);
+            return;
+        }
         if (window.OC?.Notification?.show) {
             window.OC.Notification.show(message, { timeout: 4 });
             return;
         }
-
-        const existingToast = document.querySelector('.nd-downloader-toast');
-        if (existingToast) existingToast.remove();
-
+        const existing = document.querySelector('.nd-downloader-toast');
+        if (existing) existing.remove();
         const toast = document.createElement('div');
-        toast.className = `nd-downloader-toast nd-downloader-toast-${type}`;
-
-        const iconSpan = document.createElement('span');
-        iconSpan.textContent = type === 'success' ? '✓' : type === 'error' ? '✕' : 'ℹ';
-
-        const msgSpan = document.createElement('span');
-        msgSpan.textContent = message;
-
-        toast.appendChild(iconSpan);
-        toast.appendChild(msgSpan);
+        toast.className = 'nd-downloader-toast nd-downloader-toast-' + (type || 'info');
+        toast.textContent = message;
         document.body.appendChild(toast);
-
-        setTimeout(() => {
-            toast.style.opacity = '0';
-            setTimeout(() => toast.remove(), 300);
-        }, 4000);
+        window.setTimeout(() => toast.remove(), 4000);
     }
 
-    /**
-     * Refreshes Nextcloud Files file list view.
-     */
     function refreshNextcloudFileList() {
         try {
-            if (window.OCA?.Files?.App?.fileList?.reload) {
-                window.OCA.Files.App.fileList.reload();
-            } else {
-                const reloadBtn = document.querySelector('[data-cy-files-content-breadcrumbs] [aria-label*="Reload"], [data-cy-files-content-breadcrumbs] [title*="Reload"]');
-                if (reloadBtn) reloadBtn.click();
-            }
-        } catch (e) {
-            console.debug('[ND Downloader] Could not trigger file list reload:', e);
+            const fileList = window.OCA?.Files?.App?.fileList;
+            if (fileList && typeof fileList.reload === 'function') fileList.reload();
+        } catch (error) {
+            console.debug('[ND Downloader] Could not refresh the Files list:', error);
         }
     }
 
-    /**
-     * Opens the ND Download modal dialog.
-     */
-    function openNdModal(targetFolder = '') {
-        const folder = targetFolder || getCurrentFolder();
-        const displayFolder = folder ? '/' + folder : '/';
+    function getAvailableDownloaders() {
+        if (!Array.isArray(settingsData?.downloaders)) return [];
+        let items = settingsData.downloaders.filter((item) => item && item.enabled && item.configured);
+        if (!settingsData.isAdmin) items = items.filter((item) => item.enabled && item.configured);
+        return items;
+    }
 
-        // Close any existing modal
+    function findDownloader(id) {
+        return (settingsData?.downloaders || []).find((item) => item.id === id) || null;
+    }
+
+    function supportsDownloadKind(downloader, kind) {
+        if (!downloader) return false;
+        if (kind === 'url' && downloader.id === 'qbittorrent') return downloader.capabilities?.torrentUrl === true;
+        return downloader.capabilities?.[kind] === true;
+    }
+
+    function preferredDownloaderForKind(kind, downloaders) {
+        const preferredId = kind === 'url' ? 'aria2' : 'qbittorrent';
+        const preferred = downloaders.find((item) => item.id === preferredId && supportsDownloadKind(item, kind));
+        if (preferred) return preferred.id;
+        const configuredDefault = downloaders.find((item) => item.id === settingsData?.defaultDownloader && supportsDownloadKind(item, kind));
+        if (configuredDefault) return configuredDefault.id;
+        const firstCapable = downloaders.find((item) => supportsDownloadKind(item, kind));
+        return firstCapable ? firstCapable.id : (downloaders[0]?.id || '');
+    }
+
+    function populateSelect(select, items, preferred, preserveMissingSelection) {
+        if (!select) return;
+        select.innerHTML = '';
+        const hasPreferred = items.some((item) => item.id === preferred);
+        if (preserveMissingSelection && preferred && !hasPreferred) {
+            const unavailable = document.createElement('option');
+            unavailable.value = '';
+            unavailable.textContent = 'Previously selected downloader is unavailable';
+            unavailable.disabled = true;
+            unavailable.selected = true;
+            select.appendChild(unavailable);
+        }
+        items.forEach((item) => {
+            const option = document.createElement('option');
+            option.value = item.id;
+            option.textContent = item.name || item.id;
+            select.appendChild(option);
+        });
+        if (items.some((item) => item.id === preferred)) select.value = preferred;
+        else if (items.length && !preserveMissingSelection) select.value = items[0].id;
+        select.disabled = items.length === 0;
+    }
+
+    function updateBackendSelectors() {
+        const available = getAvailableDownloaders();
+        const selector = document.getElementById('nd-downloader-backend-select');
+        const kind = document.getElementById('nd-downloader-kind-select')?.value || 'url';
+        const preferred = downloaderSelectedByUser ? selectedDownloaderId : preferredDownloaderForKind(kind, available);
+        populateSelect(selector, available, preferred, downloaderSelectedByUser);
+        if (selector?.value) selectedDownloaderId = selector.value;
+        const testSelector = document.getElementById('nd-downloader-test-backend');
+        populateSelect(testSelector, settingsData?.isAdmin ? settingsData.downloaders || [] : [], settingsData?.defaultDownloader);
+        const testControls = document.getElementById('nd-downloader-admin-test-controls');
+        if (testControls) testControls.classList.toggle('hidden', !settingsData?.isAdmin);
+        updateFormState();
+        renderSettingsSummary();
+    }
+
+    async function loadSettings() {
+        const status = document.getElementById('nd-downloader-settings-status');
+        try {
+            const data = await requestJson(getApiUrl('/api/settings'));
+            if (!data.success) throw new Error(data.error || 'Could not load downloader settings');
+            settingsData = data;
+            updateBackendSelectors();
+            if (status) status.textContent = '';
+            return data;
+        } catch (error) {
+            if (status) status.textContent = 'Could not load settings: ' + error.message;
+            showToast('Could not load downloader settings.', 'error');
+            return null;
+        }
+    }
+
+    function renderSettingsSummary() {
+        const container = document.getElementById('nd-downloader-settings-list');
+        if (!container || !settingsData) return;
+        container.innerHTML = '';
+        const items = settingsData.isAdmin ? (settingsData.downloaders || []) : getAvailableDownloaders();
+        const defaultItem = findDownloader(settingsData.defaultDownloader);
+        const defaultLine = document.getElementById('nd-downloader-settings-default');
+        const hiddenDefault = !settingsData.isAdmin && defaultItem && (!defaultItem.enabled || !defaultItem.configured);
+        if (defaultLine) defaultLine.textContent = 'Default downloader: ' + (hiddenDefault ? 'Not available' : (defaultItem ? (defaultItem.name || defaultItem.id) : 'Not configured'));
+        if (!items.length) {
+            const empty = document.createElement('p');
+            empty.textContent = settingsData.isAdmin ? 'No downloader is configured yet.' : 'No enabled downloader is available. Contact your administrator.';
+            container.appendChild(empty);
+            return;
+        }
+        items.forEach((item) => {
+            const row = document.createElement('div');
+            row.className = 'nd-downloader-settings-card';
+            const title = document.createElement('strong');
+            title.textContent = item.name || item.id;
+            const state = document.createElement('span');
+            state.className = 'nd-downloader-settings-state';
+            state.textContent = item.enabled && item.configured ? 'Enabled · Configured' : item.enabled ? 'Enabled · Needs configuration' : 'Disabled';
+            row.appendChild(title);
+            row.appendChild(state);
+            if (settingsData.isAdmin && item.endpoint) {
+                const endpoint = document.createElement('span');
+                endpoint.className = 'nd-downloader-settings-endpoint';
+                endpoint.textContent = item.endpoint;
+                row.appendChild(endpoint);
+            }
+            container.appendChild(row);
+        });
+        const adminNote = document.getElementById('nd-downloader-settings-admin-note');
+        if (adminNote) adminNote.classList.toggle('hidden', settingsData.isAdmin);
+    }
+
+    function updateFormState() {
+        const downloader = findDownloader(document.getElementById('nd-downloader-backend-select')?.value);
+        const kind = document.getElementById('nd-downloader-kind-select')?.value || 'url';
+        const hint = document.getElementById('nd-downloader-kind-hint');
+        const start = document.getElementById('nd-downloader-start-btn');
+        const selectedOptionUnavailable = downloaderSelectedByUser && selectedDownloaderId && !downloader;
+        const supported = !!downloader && downloader.enabled && downloader.configured && supportsDownloadKind(downloader, kind);
+        if (start) start.disabled = !supported;
+        if (!hint) return;
+        if (selectedOptionUnavailable) {
+            hint.textContent = 'The selected downloader is unavailable. Choose another downloader explicitly.';
+            return;
+        }
+        if (!downloader) hint.textContent = 'No enabled and configured downloader is available.';
+        else if (!supported) hint.textContent = 'The selected downloader does not support this download type.';
+        else if (kind === 'url' && downloader.id === 'qbittorrent') hint.textContent = 'qBittorrent receives this as a remote torrent source URL. Direct HTTP/FTP file URLs require aria2. A URL extension alone does not confirm the content is a valid torrent.';
+        else if (kind === 'url') hint.textContent = 'aria2 supports direct HTTP, HTTPS, and FTP downloads.';
+        else if (kind === 'magnet') hint.textContent = 'The Magnet link is sent to the selected downloader without automatic fallback.';
+        else hint.textContent = 'Choose a .torrent file no larger than 5 MiB. The selected service validates its contents.';
+    }
+
+    function setTorrentFile(file) {
+        const input = document.getElementById('nd-downloader-torrent-input');
+        const note = document.getElementById('nd-downloader-torrent-name');
+        if (!file) {
+            selectedTorrentFile = null;
+            if (input) input.value = '';
+            if (note) note.textContent = '';
+            return true;
+        }
+        if (!/\.torrent$/i.test(file.name || '')) {
+            showToast('Choose a file with the .torrent extension.', 'error');
+            return false;
+        }
+        if (file.size > MAX_TORRENT_BYTES) {
+            showToast('Torrent files must be 5 MiB or smaller.', 'error');
+            return false;
+        }
+        selectedTorrentFile = file;
+        if (note) note.textContent = file.name + ' (' + formatBytes(file.size) + ')';
+        return true;
+    }
+
+    async function fileToBase64(file) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let binary = '';
+        const chunkSize = 0x8000;
+        for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length)));
+        }
+        return window.btoa(binary);
+    }
+
+    function openNdModal(targetFolder, droppedFile, droppedText) {
+        const folder = targetFolder == null ? getCurrentFolder() : targetFolder;
         closeNdModal();
+        renderedTaskIds.clear();
+        selectedTorrentFile = null;
 
         const overlay = document.createElement('div');
         overlay.id = 'nd-downloader-modal-overlay';
         overlay.className = 'nd-downloader-modal-overlay';
-
-        overlay.innerHTML = `
-            <div class="nd-downloader-modal" role="dialog" aria-modal="true" aria-labelledby="nd-downloader-modal-title">
-                <div class="nd-downloader-modal-header">
-                    <h2 class="nd-downloader-modal-title" id="nd-downloader-modal-title">
-                        ${ND_SVG_ICON}
-                        <span>ND Downloader</span>
-                    </h2>
-                    <button type="button" class="nd-downloader-modal-close" id="nd-downloader-modal-close" aria-label="Close">✕</button>
-                </div>
-
-                <div class="nd-downloader-tabs">
-                    <button type="button" class="nd-downloader-tab-btn active" data-tab="download">Download</button>
-                    <button type="button" class="nd-downloader-tab-btn" data-tab="settings">ND Settings ⚙️</button>
-                </div>
-
-                <div class="nd-downloader-modal-body">
-                    <!-- DOWNLOAD TAB -->
-                    <div class="nd-downloader-tab-content active" id="nd-downloader-tab-download">
-                        <div class="nd-downloader-folder-badge">
-                            <span>📁 Saving directly to:</span>
-                            <strong id="nd-downloader-current-dir"></strong>
-                        </div>
-
-                        <div class="nd-downloader-dropzone" id="nd-downloader-dropzone">
-                            <div class="nd-downloader-dropzone-icon">⚡</div>
-                            <div class="nd-downloader-dropzone-text">Drop a link or .torrent file here, or paste below</div>
-                        </div>
-
-                        <div class="nd-downloader-form-group">
-                            <label for="nd-downloader-url-input">Download Link (URL / Magnet / Torrent):</label>
-                            <textarea id="nd-downloader-url-input" placeholder="https://example.com/file.zip&#10;magnet:?xt=urn:btih:...&#10;https://.../source.torrent" autofocus></textarea>
-                            <div class="nd-downloader-hint">Supports HTTP/HTTPS, FTP, Magnet links, and direct URLs.</div>
-                        </div>
-
-                        <div class="nd-downloader-form-group">
-                            <label for="nd-downloader-filename-input">Custom File Name (optional):</label>
-                            <input type="text" id="nd-downloader-filename-input" placeholder="e.g. video.mp4 (leave empty for auto-detect)">
-                        </div>
-
-                        <!-- LIVE PROGRESS CONTAINER -->
-                        <div id="nd-downloader-progress-container" style="display: none;"></div>
-
-                        <div class="nd-downloader-modal-actions">
-                            <button type="button" class="nd-downloader-btn nd-downloader-btn-secondary" id="nd-downloader-cancel-btn">Cancel</button>
-                            <button type="button" class="nd-downloader-btn nd-downloader-btn-primary" id="nd-downloader-start-btn">
-                                <span>⚡ Start Download</span>
-                            </button>
-                        </div>
-                    </div>
-
-                    <!-- SETTINGS TAB -->
-                    <div class="nd-downloader-tab-content" id="nd-downloader-tab-settings">
-                        <div class="nd-downloader-form-group">
-                            <label for="nd-downloader-setting-endpoint">Download Server URL (/mdxp):</label>
-                            <input type="text" id="nd-downloader-setting-endpoint" placeholder="http://nd-server:16801">
-                            <div class="nd-downloader-hint">ND / Motrix RPC endpoint exposing /mdxp (default: http://nd-server:16801).</div>
-                        </div>
-
-                        <div class="nd-downloader-form-group">
-                            <label for="nd-downloader-setting-token">Secret RPC Token (Optional):</label>
-                            <input type="password" id="nd-downloader-setting-token" placeholder="Bearer RPC Token">
-                        </div>
-
-                        <div class="nd-downloader-form-group">
-                            <label for="nd-downloader-setting-savedir">Default Download Directory:</label>
-                            <input type="text" id="nd-downloader-setting-savedir" placeholder="/downloads">
-                            <div class="nd-downloader-hint">Mounted path inside container mapping directly to Nextcloud storage.</div>
-                        </div>
-
-                        <div id="nd-downloader-settings-status" style="margin-bottom: 12px; font-size: 13px;"></div>
-
-                        <div style="display: flex; gap: 10px; margin-bottom: 16px;">
-                            <a href="${getApiUrl('')}" target="_blank" class="nd-downloader-btn nd-downloader-btn-secondary" style="font-size: 12px; text-decoration: none;">
-                                <span>Open ND Downloader ↗</span>
-                            </a>
-                        </div>
-
-                        <div class="nd-downloader-modal-actions">
-                            <button type="button" class="nd-downloader-btn nd-downloader-btn-secondary" id="nd-downloader-test-settings-btn">Test Connection</button>
-                            <button type="button" class="nd-downloader-btn nd-downloader-btn-primary" id="nd-downloader-save-settings-btn">Save Settings</button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        `;
-
+        overlay.innerHTML = '<div class="nd-downloader-modal" role="dialog" aria-modal="true" aria-labelledby="nd-downloader-modal-title">' +
+            '<div class="nd-downloader-modal-header"><h2 class="nd-downloader-modal-title" id="nd-downloader-modal-title">' + ND_SVG_ICON + '<span>ND Downloader</span></h2><button type="button" class="nd-downloader-modal-close" id="nd-downloader-modal-close" aria-label="Close">✕</button></div>' +
+            '<div class="nd-downloader-tabs"><button type="button" class="nd-downloader-tab-btn active" data-tab="download">Download</button><button type="button" class="nd-downloader-tab-btn" data-tab="settings">Connections</button></div>' +
+            '<div class="nd-downloader-modal-body">' +
+                '<div class="nd-downloader-tab-content active" id="nd-downloader-tab-download">' +
+                    '<div class="nd-downloader-folder-badge"><span>Nextcloud destination:</span><strong id="nd-downloader-current-dir"></strong></div>' +
+                    '<div class="nd-downloader-form-group"><label for="nd-downloader-backend-select">Download with:</label><select id="nd-downloader-backend-select"></select></div>' +
+                    '<div class="nd-downloader-form-group"><label for="nd-downloader-kind-select">Download type:</label><select id="nd-downloader-kind-select"><option value="url">URL</option><option value="magnet">Magnet link</option><option value="torrent">.torrent file</option></select><div class="nd-downloader-hint" id="nd-downloader-kind-hint"></div></div>' +
+                    '<div class="nd-downloader-dropzone" id="nd-downloader-dropzone" tabindex="0"><div class="nd-downloader-dropzone-icon">⚡</div><div class="nd-downloader-dropzone-text">Drop a link or .torrent file here</div></div>' +
+                    '<div class="nd-downloader-form-group" id="nd-downloader-url-group"><label for="nd-downloader-url-input" id="nd-downloader-url-label">Download URL:</label><textarea id="nd-downloader-url-input" placeholder="https://example.com/file.zip"></textarea></div>' +
+                    '<div class="nd-downloader-form-group hidden" id="nd-downloader-magnet-group"><label for="nd-downloader-magnet-input">Magnet URI:</label><textarea id="nd-downloader-magnet-input" placeholder="magnet:?xt=urn:btih:..."></textarea></div>' +
+                    '<div class="nd-downloader-form-group hidden" id="nd-downloader-torrent-group"><label for="nd-downloader-torrent-input">Torrent file (maximum 5 MiB):</label><input type="file" id="nd-downloader-torrent-input" accept=".torrent,application/x-bittorrent"><span id="nd-downloader-torrent-name"></span></div>' +
+                    '<div class="nd-downloader-form-group" id="nd-downloader-filename-group"><label for="nd-downloader-filename-input">Custom file name (optional):</label><input type="text" id="nd-downloader-filename-input" placeholder="e.g. video.mp4"></div>' +
+                    '<div class="nd-downloader-form-group"><label for="nd-downloader-target-folder">Destination folder in Nextcloud:</label><input type="text" id="nd-downloader-target-folder"></div>' +
+                    '<div id="nd-downloader-progress-container" style="display:none;"></div>' +
+                    '<div class="nd-downloader-modal-actions"><button type="button" class="nd-downloader-btn nd-downloader-btn-secondary" id="nd-downloader-cancel-btn">Close</button><button type="button" class="nd-downloader-btn nd-downloader-btn-primary" id="nd-downloader-start-btn" disabled><span>⚡ Start Download</span></button></div>' +
+                '</div>' +
+                '<div class="nd-downloader-tab-content" id="nd-downloader-tab-settings">' +
+                    '<p class="nd-downloader-hint" id="nd-downloader-settings-default"></p><div id="nd-downloader-settings-list" class="nd-downloader-settings-backends"></div>' +
+                    '<p class="nd-downloader-hint hidden" id="nd-downloader-settings-admin-note">Administrators can edit services, credentials, and safety limits in Nextcloud administration settings.</p>' +
+                    '<div id="nd-downloader-admin-test-controls" class="nd-downloader-form-group hidden"><label for="nd-downloader-test-backend">Test saved connection:</label><div class="nd-downloader-test-controls"><select id="nd-downloader-test-backend"></select><button type="button" class="nd-downloader-btn nd-downloader-btn-secondary" id="nd-downloader-test-btn">Test Connection</button></div></div>' +
+                    '<div id="nd-downloader-settings-status" role="status"></div><div id="nd-downloader-test-result" role="status"></div>' +
+                '</div>' +
+            '</div></div>';
         document.body.appendChild(overlay);
+        document.getElementById('nd-downloader-current-dir').textContent = '/' + (folder || '');
+        document.getElementById('nd-downloader-target-folder').value = folder || '';
 
-        const currentDirEl = document.getElementById('nd-downloader-current-dir');
-        if (currentDirEl) {
-            currentDirEl.textContent = displayFolder;
-        }
-
-        // Hook close events
         document.getElementById('nd-downloader-modal-close').addEventListener('click', closeNdModal);
         document.getElementById('nd-downloader-cancel-btn').addEventListener('click', closeNdModal);
-        overlay.addEventListener('click', (e) => {
-            if (e.target === overlay) closeNdModal();
+        overlay.addEventListener('click', (event) => { if (event.target === overlay) closeNdModal(); });
+        overlay.querySelectorAll('.nd-downloader-tab-btn').forEach((button) => button.addEventListener('click', () => {
+            overlay.querySelectorAll('.nd-downloader-tab-btn').forEach((item) => item.classList.remove('active'));
+            overlay.querySelectorAll('.nd-downloader-tab-content').forEach((item) => item.classList.remove('active'));
+            button.classList.add('active');
+            document.getElementById('nd-downloader-tab-' + button.dataset.tab).classList.add('active');
+            if (button.dataset.tab === 'settings') loadSettings();
+        }));
+
+        const kind = document.getElementById('nd-downloader-kind-select');
+        kind.addEventListener('change', updateKindGroups);
+        document.getElementById('nd-downloader-backend-select').addEventListener('change', (event) => {
+            downloaderSelectedByUser = true;
+            selectedDownloaderId = event.target.value;
+            updateKindGroups();
+            updateFormState();
         });
-
-        // Tab switching
-        const tabBtns = overlay.querySelectorAll('.nd-downloader-tab-btn');
-        tabBtns.forEach(btn => {
-            btn.addEventListener('click', () => {
-                tabBtns.forEach(b => b.classList.remove('active'));
-                overlay.querySelectorAll('.nd-downloader-tab-content').forEach(c => c.classList.remove('active'));
-                btn.classList.add('active');
-                const targetTab = btn.getAttribute('data-tab');
-                document.getElementById(`nd-downloader-tab-${targetTab}`).classList.add('active');
-
-                if (targetTab === 'settings') {
-                    loadSettings();
-                }
-            });
+        document.getElementById('nd-downloader-start-btn').addEventListener('click', handleStartDownload);
+        document.getElementById('nd-downloader-test-btn').addEventListener('click', testSavedConnection);
+        document.getElementById('nd-downloader-torrent-input').addEventListener('change', (event) => {
+            const file = event.target.files && event.target.files[0];
+            if (file && !setTorrentFile(file)) event.target.value = '';
         });
-
-        // Drag & Drop onto modal dropzone
+        document.getElementById('nd-downloader-url-input').addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                event.preventDefault();
+                handleStartDownload();
+            }
+        });
         const dropzone = document.getElementById('nd-downloader-dropzone');
-        const urlInput = document.getElementById('nd-downloader-url-input');
+        ['dragenter', 'dragover'].forEach((name) => dropzone.addEventListener(name, (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            dropzone.classList.add('dragover');
+        }));
+        ['dragleave', 'drop'].forEach((name) => dropzone.addEventListener(name, (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            dropzone.classList.remove('dragover');
+        }));
+        dropzone.addEventListener('drop', (event) => handleDrop(event.dataTransfer));
 
-        ['dragenter', 'dragover'].forEach(eventName => {
-            dropzone.addEventListener(eventName, (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                dropzone.classList.add('dragover');
-            });
-        });
-
-        ['dragleave', 'drop'].forEach(eventName => {
-            dropzone.addEventListener(eventName, (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                dropzone.classList.remove('dragover');
-            });
-        });
-
-        dropzone.addEventListener('drop', (e) => {
-            const text = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
-            if (text) {
-                urlInput.value = text.trim();
-                urlInput.focus();
+        if (droppedFile) {
+            if (setTorrentFile(droppedFile)) {
+                kind.value = 'torrent';
+                updateKindGroups();
             }
-        });
-
-        // Start Download Click
-        const startBtn = document.getElementById('nd-downloader-start-btn');
-        startBtn.addEventListener('click', () => handleStartDownload(folder));
-
-        // Enter key to download
-        urlInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                handleStartDownload(folder);
-            }
-        });
-
-        // Settings Buttons
-        document.getElementById('nd-downloader-test-settings-btn').addEventListener('click', testSettings);
-        document.getElementById('nd-downloader-save-settings-btn').addEventListener('click', saveSettings);
-
-        // Check and render active downloads immediately upon opening the modal
-        checkAndDisplayActiveDownloads(folder);
+        } else if (droppedText) {
+            fillDroppedText(droppedText);
+        }
+        loadSettings();
+        checkAndDisplayTasks();
     }
 
-    /**
-     * Set of completed task IDs in this session to prevent spamming rescan & notifications.
-     */
-    const sessionCompletedTasks = new Set();
+    function updateKindGroups() {
+        const kind = document.getElementById('nd-downloader-kind-select').value;
+        document.getElementById('nd-downloader-url-group').classList.toggle('hidden', kind !== 'url');
+        document.getElementById('nd-downloader-magnet-group').classList.toggle('hidden', kind !== 'magnet');
+        document.getElementById('nd-downloader-torrent-group').classList.toggle('hidden', kind !== 'torrent');
+        document.getElementById('nd-downloader-filename-group').classList.toggle('hidden', kind === 'magnet');
+        if (!downloaderSelectedByUser) updateBackendSelectors();
+        const urlLabel = document.getElementById('nd-downloader-url-label');
+        const backend = findDownloader(document.getElementById('nd-downloader-backend-select')?.value);
+        if (urlLabel) urlLabel.textContent = backend?.id === 'qbittorrent' ? 'Remote torrent URL:' : 'Download URL (HTTP / HTTPS / FTP):';
+        updateFormState();
+    }
 
-    /**
-     * Closes the ND modal and cleanly stops background polling.
-     */
+    function fillDroppedText(text) {
+        const firstLine = String(text).split(/\r?\n/).map((line) => line.trim()).find((line) => line && !line.startsWith('#')) || '';
+        if (/^magnet:\?/i.test(firstLine)) {
+            document.getElementById('nd-downloader-kind-select').value = 'magnet';
+            document.getElementById('nd-downloader-magnet-input').value = firstLine;
+        } else if (/^(https?|ftp):\/\//i.test(firstLine)) {
+            document.getElementById('nd-downloader-kind-select').value = 'url';
+            document.getElementById('nd-downloader-url-input').value = firstLine;
+        }
+        updateKindGroups();
+    }
+
+    function handleDrop(dataTransfer) {
+        const file = dataTransfer?.files?.[0];
+        if (file && /\.torrent$/i.test(file.name || '')) {
+            if (setTorrentFile(file)) {
+                document.getElementById('nd-downloader-kind-select').value = 'torrent';
+                updateKindGroups();
+            }
+            return;
+        }
+        const text = dataTransfer?.getData('text/uri-list') || dataTransfer?.getData('text/plain') || '';
+        if (text) fillDroppedText(text);
+    }
+
+    async function handleStartDownload() {
+        const button = document.getElementById('nd-downloader-start-btn');
+        const kind = document.getElementById('nd-downloader-kind-select').value;
+        const downloaderId = document.getElementById('nd-downloader-backend-select').value;
+        const downloader = findDownloader(downloaderId);
+        const targetFolder = document.getElementById('nd-downloader-target-folder').value.trim();
+        const filename = document.getElementById('nd-downloader-filename-input').value.trim();
+        const payload = { downloader: downloaderId, kind: kind, targetFolder: targetFolder };
+        if (!downloader || !downloader.enabled || !downloader.configured) return showToast('The selected downloader is not enabled and configured.', 'error');
+        if (!supportsDownloadKind(downloader, kind)) return showToast('The selected downloader does not support this download type.', 'error');
+        if (filename) payload.filename = filename;
+        if (kind === 'url') {
+            const url = document.getElementById('nd-downloader-url-input').value.trim();
+            if (!url) return showToast('Please enter a download URL.', 'error');
+            if (downloaderId === 'qbittorrent' && !/^https?:\/\//i.test(url)) return showToast('qBittorrent requires an HTTP or HTTPS remote torrent URL.', 'error');
+            payload.url = url;
+        } else if (kind === 'magnet') {
+            const magnet = document.getElementById('nd-downloader-magnet-input').value.trim();
+            if (!magnet) return showToast('Please enter a Magnet link.', 'error');
+            payload.magnet = magnet;
+        } else {
+            if (!selectedTorrentFile) return showToast('Choose a .torrent file first.', 'error');
+            if (selectedTorrentFile.size > MAX_TORRENT_BYTES) return showToast('Torrent files must be 5 MiB or smaller.', 'error');
+            try {
+                payload.torrent = await fileToBase64(selectedTorrentFile);
+            } catch (error) {
+                return showToast('Could not read the torrent file: ' + error.message, 'error');
+            }
+        }
+        button.disabled = true;
+        button.textContent = 'Adding task…';
+        try {
+            const data = await requestJson(getApiUrl('/api/tasks'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!data.success) throw new Error(data.error || 'Failed to add download');
+            activeTaskId = data.task?.id == null ? null : String(data.task.id);
+            document.getElementById('nd-downloader-url-input').value = '';
+            document.getElementById('nd-downloader-magnet-input').value = '';
+            document.getElementById('nd-downloader-filename-input').value = '';
+            setTorrentFile(null);
+            showToast('Download request accepted by ' + (downloader.name || downloader.id) + '.', 'success');
+            await pollTasks();
+        } catch (error) {
+            showToast('Failed to add download: ' + error.message, 'error');
+        } finally {
+            button.textContent = '⚡ Start Download';
+            updateFormState();
+        }
+    }
+
+    function taskStatusLabel(status) {
+        return ({
+            submitting: 'SUBMITTING', metadata: 'METADATA', downloading: 'DOWNLOADING', queued: 'QUEUED', paused: 'PAUSED',
+            checking: 'CHECKING', moving: 'MOVING', completed: 'COMPLETE', error: 'ERROR', offline: 'OFFLINE', missing: 'MISSING', legacy: 'LEGACY'
+        })[status] || String(status || 'UNKNOWN').toUpperCase();
+    }
+
+    function taskStatusMessage(task) {
+        if (task.deletePending || pendingDeleteTaskIds.has(String(task.id))) {
+            return 'Removal requested. Waiting for the downloader to confirm.';
+        }
+        if (task.status === 'missing') {
+            return 'This task is no longer present in the downloader. You can remove its record; downloaded files are kept.';
+        }
+        if (task.status === 'legacy') {
+            return 'Legacy task from the previous downloader. It cannot be controlled here; removing it will keep downloaded files.';
+        }
+        if (task.status === 'offline') {
+            return 'The downloader is unavailable. Task controls may return when the connection is restored.';
+        }
+        if (task.status === 'error' && task.error) return task.error;
+        return '';
+    }
+
+    function taskMetric(task) {
+        if (!task || task.id == null) return null;
+        return {
+            id: String(task.id), task: task,
+            progress: Math.max(0, Math.min(100, (Number(task.progress) || 0) * 100)),
+            done: formatBytes(task.bytesDone),
+            total: Number(task.bytesTotal) > 0 ? formatBytes(task.bytesTotal) : 'Unknown size',
+            speed: Number(task.speedBps) || 0,
+            uploadSpeed: Number(task.uploadSpeedBps) || 0,
+            eta: formatEta(task.etaSec)
+        };
+    }
+
+    function makeTaskButton(text, action, taskId, className) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'nd-downloader-mini-btn' + (className ? ' ' + className : '');
+        button.textContent = text;
+        button.dataset.action = action;
+        button.dataset.taskId = taskId;
+        return button;
+    }
+
+    function renderTaskActions(task, container) {
+        container.innerHTML = '';
+        const removalPending = !!task.deletePending || pendingDeleteTaskIds.has(String(task.id));
+        if (!removalPending && task.canPause) container.appendChild(makeTaskButton('⏸ Pause', 'pause', String(task.id)));
+        if (!removalPending && task.canResume) container.appendChild(makeTaskButton('▶ Resume', 'resume', String(task.id)));
+        if (!removalPending && task.canSync) container.appendChild(makeTaskButton(task.importState === 'failed' ? '↻ Retry import' : '📂 Import to Files', 'sync', String(task.id)));
+        if (task.importState === 'imported') {
+            const link = document.createElement('a');
+            const path = String(task.targetFolder || '').split('/').filter(Boolean).map(encodeURIComponent).join('/');
+            link.href = '/apps/files/?dir=/' + path;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.className = 'nd-downloader-mini-btn nd-downloader-mini-btn-open';
+            link.textContent = 'Open in Files ↗';
+            container.appendChild(link);
+        }
+        const removeButton = makeTaskButton(removalPending ? 'Removal pending…' : '✕ Remove', 'delete', String(task.id), 'nd-downloader-mini-btn-danger');
+        removeButton.disabled = removalPending;
+        container.appendChild(removeButton);
+    }
+
+    function updateOrRenderTaskCard(metric) {
+        const container = document.getElementById('nd-downloader-progress-container');
+        if (!container || !metric) return;
+        const task = metric.task;
+        container.style.display = 'block';
+        let card = document.getElementById('nd-downloader-task-' + metric.id);
+        if (!card) {
+            card = document.createElement('div');
+            card.className = 'nd-downloader-task-card';
+            card.id = 'nd-downloader-task-' + metric.id;
+            card.dataset.taskId = metric.id;
+            const header = document.createElement('div');
+            header.className = 'nd-downloader-task-card-header';
+            const name = document.createElement('span');
+            name.className = 'nd-downloader-task-name';
+            const badges = document.createElement('div');
+            badges.className = 'nd-downloader-task-badges';
+            const backendBadge = document.createElement('span');
+            backendBadge.className = 'nd-downloader-task-backend';
+            const statusBadge = document.createElement('span');
+            statusBadge.className = 'nd-downloader-task-status-badge';
+            badges.appendChild(backendBadge);
+            badges.appendChild(statusBadge);
+            header.appendChild(name);
+            header.appendChild(badges);
+            const track = document.createElement('div');
+            track.className = 'nd-downloader-progress-bar-bg';
+            const fill = document.createElement('div');
+            fill.className = 'nd-downloader-progress-bar-fill';
+            track.appendChild(fill);
+            const importStatus = document.createElement('div');
+            importStatus.className = 'nd-downloader-task-import';
+            const meta = document.createElement('div');
+            meta.className = 'nd-downloader-task-meta';
+            const stats = document.createElement('div');
+            stats.className = 'nd-downloader-task-meta-stats';
+            const actions = document.createElement('div');
+            actions.className = 'nd-downloader-task-actions';
+            meta.appendChild(stats);
+            meta.appendChild(actions);
+            card.appendChild(header);
+            card.appendChild(track);
+            card.appendChild(importStatus);
+            card.appendChild(meta);
+            container.prepend(card);
+        }
+        const removalPending = !!task.deletePending || pendingDeleteTaskIds.has(metric.id);
+        card.dataset.deletePending = removalPending ? 'true' : 'false';
+        const backend = findDownloader(task.downloader);
+        const name = card.querySelector('.nd-downloader-task-name');
+        name.textContent = task.name || ('Task ' + task.id);
+        name.title = task.name || '';
+        card.querySelector('.nd-downloader-task-backend').textContent = backend ? (backend.name || backend.id) : (task.downloader || 'Unknown');
+        const badge = card.querySelector('.nd-downloader-task-status-badge');
+        badge.className = 'nd-downloader-task-status-badge nd-downloader-status-' + (task.status || 'unknown');
+        badge.textContent = taskStatusLabel(task.status);
+        const fill = card.querySelector('.nd-downloader-progress-bar-fill');
+        fill.style.width = metric.progress + '%';
+        fill.classList.toggle('active', task.status === 'downloading');
+        fill.classList.toggle('indeterminate', task.status === 'metadata' || task.status === 'checking');
+        const stats = card.querySelector('.nd-downloader-task-meta-stats');
+        stats.textContent = metric.progress.toFixed(1) + '% (' + metric.done + ' / ' + metric.total + ')';
+        if (metric.speed > 0) stats.textContent += ' · ↓ ' + formatSpeed(metric.speed);
+        if (metric.uploadSpeed > 0) stats.textContent += ' · ↑ ' + formatSpeed(metric.uploadSpeed);
+        if (metric.eta) stats.textContent += ' · ' + metric.eta;
+        if (task.seeding) stats.textContent += ' · Seeding';
+        if (task.error) stats.textContent += ' · ' + task.error;
+        const importStatus = card.querySelector('.nd-downloader-task-import');
+        importStatus.className = 'nd-downloader-task-import import-' + (task.importState || 'pending');
+        if (task.importState === 'imported') importStatus.textContent = 'Saved in Nextcloud Files' + (task.destination ? ': ' + task.destination : '');
+        else if (task.importState === 'importing') importStatus.textContent = 'Importing to Nextcloud Files…';
+        else if (task.importState === 'pending' && task.downloadComplete) importStatus.textContent = 'Waiting to import to Nextcloud Files…';
+        else if (task.importState === 'failed') importStatus.textContent = 'Import failed' + (task.importError ? ': ' + task.importError : '');
+        else importStatus.textContent = '';
+        const statusMessage = taskStatusMessage(task);
+        let statusNote = card.querySelector('.nd-downloader-task-status-note');
+        if (statusMessage) {
+            if (!statusNote) {
+                statusNote = document.createElement('div');
+                statusNote.className = 'nd-downloader-task-status-note';
+                card.insertBefore(statusNote, card.querySelector('.nd-downloader-task-meta'));
+            }
+            statusNote.textContent = statusMessage;
+        } else if (statusNote) {
+            statusNote.remove();
+        }
+        renderTaskActions(task, card.querySelector('.nd-downloader-task-actions'));
+        renderedTaskIds.add(metric.id);
+    }
+
+    function taskActionHandler(event) {
+        const button = event.target.closest('.nd-downloader-mini-btn[data-action]');
+        if (!button) return;
+        const action = button.dataset.action;
+        const taskId = button.dataset.taskId;
+        if (!action || !taskId) return;
+        const task = Array.from(document.querySelectorAll('.nd-downloader-task-card')).find((card) => card.dataset.taskId === taskId);
+        if (['pause', 'resume', 'delete'].includes(action) && (pendingDeleteTaskIds.has(taskId) || task?.dataset.deletePending === 'true')) return;
+        if (action === 'delete' && !window.confirm('Remove this download task? Downloaded files will be kept.')) return;
+        if (action === 'delete') {
+            pendingDeleteTaskIds.add(taskId);
+            deleteRequestsInFlight.add(taskId);
+            if (task) {
+                task.dataset.deletePending = 'true';
+                task.querySelectorAll('[data-action="pause"], [data-action="resume"], [data-action="delete"]').forEach((control) => { control.disabled = true; });
+            }
+        }
+        button.disabled = true;
+        const body = action === 'delete' ? { deleteFiles: false } : {};
+        requestJson(getApiUrl('/api/tasks/' + encodeURIComponent(taskId) + '/' + action), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        }).then(async (data) => {
+            if (!data.success) throw new Error(data.error || 'Task action failed');
+            if (action === 'delete') deleteRequestsInFlight.delete(taskId);
+            if (action === 'sync' && data.queued) showToast('Import queued. Waiting for Nextcloud Files import to finish.', 'info');
+            if (action === 'delete') {
+                if (data.removed === true) {
+                    pendingDeleteTaskIds.delete(taskId);
+                    const card = document.getElementById('nd-downloader-task-' + taskId);
+                    if (card) card.remove();
+                    renderedTaskIds.delete(taskId);
+                    showToast('Download task removed. Downloaded files were kept.', 'success');
+                } else if (data.pending === true) {
+                    showToast('Removal requested. Waiting for the downloader to confirm.', 'info');
+                } else {
+                    pendingDeleteTaskIds.delete(taskId);
+                    showToast('Removal was not confirmed. Refresh the task list and try again.', 'error');
+                }
+            }
+            await pollTasks();
+        }).catch(async (error) => {
+            if (action === 'delete') deleteRequestsInFlight.delete(taskId);
+            showToast('Task action failed: ' + error.message, 'error');
+            await pollTasks();
+        }).finally(() => { button.disabled = false; });
+    }
+
+    async function checkAndDisplayTasks() {
+        const container = document.getElementById('nd-downloader-progress-container');
+        if (container && !container._hasHandlers) {
+            container.addEventListener('click', taskActionHandler);
+            container._hasHandlers = true;
+        }
+        await pollTasks();
+        startTaskPolling();
+    }
+
+    async function pollTasks() {
+        try {
+            const data = await requestJson(getApiUrl('/api/tasks'));
+            if (!data.success || !Array.isArray(data.tasks)) throw new Error(data.error || 'Could not load downloads');
+            const tasks = data.tasks;
+            const tasksById = new Map(tasks.map((task) => [String(task.id), task]));
+            pendingDeleteTaskIds.forEach((taskId) => {
+                if (deleteRequestsInFlight.has(taskId)) return;
+                const task = tasksById.get(taskId);
+                if (!task || !task.deletePending) pendingDeleteTaskIds.delete(taskId);
+            });
+            tasks.forEach((task) => {
+                const previous = importStates.get(task.id);
+                if (taskBaselineLoaded && task.importState === 'imported' && previous !== 'imported') {
+                    showToast((task.name || 'Download') + ' is now available in Nextcloud Files.', 'success');
+                    refreshNextcloudFileList();
+                }
+                importStates.set(task.id, task.importState || 'pending');
+            });
+            taskBaselineLoaded = true;
+            const visibleTasks = tasks.filter((task) => ACTIVE_STATUSES.has(task.status) || ['missing', 'legacy', 'offline'].includes(task.status) || task.deletePending || (task.downloadComplete && (task.importState === 'pending' || task.importState === 'importing' || task.importState === 'failed')) || String(task.id) === String(activeTaskId) || renderedTaskIds.has(String(task.id)));
+            visibleTasks.forEach((task) => updateOrRenderTaskCard(taskMetric(task)));
+            renderedTaskIds.forEach((taskId) => {
+                if (!tasks.some((task) => String(task.id) === taskId)) {
+                    const card = document.getElementById('nd-downloader-task-' + taskId);
+                    if (card) card.remove();
+                    renderedTaskIds.delete(taskId);
+                }
+            });
+            return tasks;
+        } catch (error) {
+            console.debug('[ND Downloader] Could not refresh task status:', error);
+            return [];
+        }
+    }
+
+    function startTaskPolling() {
+        if (pollInterval) window.clearInterval(pollInterval);
+        pollInterval = window.setInterval(() => {
+            if (!document.getElementById('nd-downloader-modal-overlay')) {
+                window.clearInterval(pollInterval);
+                pollInterval = null;
+                return;
+            }
+            pollTasks();
+        }, 2500);
+    }
+
+    async function testSavedConnection() {
+        const button = document.getElementById('nd-downloader-test-btn');
+        const result = document.getElementById('nd-downloader-test-result');
+        const downloader = document.getElementById('nd-downloader-test-backend')?.value;
+        if (!button || !result || !downloader) return;
+        button.disabled = true;
+        result.className = 'nd-downloader-test-result';
+        result.textContent = 'Testing saved connection…';
+        try {
+            const data = await requestJson(getApiUrl('/api/settings/test'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ downloader: downloader })
+            });
+            result.classList.add(data.success ? 'test-success' : 'test-error');
+            result.textContent = data.success ? 'Connection successful.' : 'Connection failed: ' + (data.error || 'Unreachable');
+        } catch (error) {
+            result.className = 'nd-downloader-test-result test-error';
+            result.textContent = 'Connection test failed: ' + error.message;
+        } finally {
+            button.disabled = false;
+        }
+    }
+
     function closeNdModal() {
         if (pollInterval) {
-            clearInterval(pollInterval);
+            window.clearInterval(pollInterval);
             pollInterval = null;
         }
         activeTaskId = null;
+        selectedTorrentFile = null;
         const overlay = document.getElementById('nd-downloader-modal-overlay');
         if (overlay) overlay.remove();
     }
 
-    /**
-     * Robust parser for task metrics.
-     */
-    function parseTaskMetrics(t) {
-        if (!t) return null;
-        const total = Number(t.bytesTotal ?? t.totalLength ?? t.size ?? 0);
-        const completed = Number(t.bytesDone ?? t.completedLength ?? t.downloaded ?? 0);
-
-        let percent = 0;
-        if (t.progress != null && !isNaN(t.progress)) {
-            const p = Number(t.progress);
-            percent = (p <= 1 && p > 0) ? (p * 100).toFixed(1) : Math.min(100, p.toFixed(1));
-        } else if (total > 0) {
-            percent = Math.min(100, ((completed / total) * 100).toFixed(1));
-        }
-
-        const speed = Number(t.speedBps ?? t.downloadSpeed ?? 0);
-        const etaSec = Number(t.etaSec ?? t.eta ?? 0);
-        const eta = formatEta(etaSec);
-        const status = String(t.status || 'downloading').toLowerCase();
-        const name = t.name || t.filename || 'Download Task';
-        const id = t.id || t.taskId;
-
-        return {
-            id,
-            name,
-            status,
-            percent: parseFloat(percent) || 0,
-            percentDisplay: (parseFloat(percent) || 0) + '%',
-            completed,
-            completedDisplay: formatBytes(completed),
-            total,
-            totalDisplay: total > 0 ? formatBytes(total) : 'Unknown size',
-            speed,
-            speedDisplay: formatSpeed(speed),
-            eta,
-            error: t.error || null,
-        };
-    }
-
-    /**
-     * Initializes action handlers on the progress container (delegated once).
-     */
-    function initProgressContainerHandlers() {
-        const container = document.getElementById('nd-downloader-progress-container');
-        if (!container || container._hasHandlers) return;
-        container._hasHandlers = true;
-
-        container.addEventListener('click', async (e) => {
-            const btn = e.target.closest('.nd-downloader-mini-btn');
-            if (!btn) return;
-            const action = btn.getAttribute('data-action');
-            const taskId = btn.getAttribute('data-task-id');
-            if (!action || !taskId) return;
-
-            btn.disabled = true;
-
-            try {
-                if (action === 'pause') {
-                    btn.textContent = 'Pausing...';
-                    await fetch(getApiUrl(`/api/tasks/${taskId}/pause`), {
-                        method: 'POST',
-                        headers: { 'requesttoken': getRequestToken() },
-                    });
-                } else if (action === 'resume') {
-                    btn.textContent = 'Resuming...';
-                    await fetch(getApiUrl(`/api/tasks/${taskId}/resume`), {
-                        method: 'POST',
-                        headers: { 'requesttoken': getRequestToken() },
-                    });
-                } else if (action === 'cancel') {
-                    if (!confirm('Cancel and remove this download task?')) {
-                        btn.disabled = false;
-                        return;
-                    }
-                    btn.textContent = 'Removing...';
-                    const delRes = await fetch(getApiUrl(`/api/tasks/${taskId}/delete`), {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'requesttoken': getRequestToken(),
-                        },
-                        body: JSON.stringify({ deleteFiles: false }),
-                    });
-                    const data = await delRes.json().catch(() => ({}));
-                    if (delRes.ok && data.success) {
-                        const card = document.getElementById(`nd-downloader-task-${taskId}`);
-                        if (card) card.remove();
-                        showToast('Download task removed', 'info');
-                    } else {
-                        const errMsg = data.error || `Failed to remove task (HTTP ${delRes.status})`;
-                        showToast(errMsg, 'error');
-                        btn.textContent = '✕ Remove';
-                    }
-                }
-            } catch (err) {
-                console.error('[ND Downloader] Action failed:', err);
-                showToast(`Action failed: ${err.message}`, 'error');
-            } finally {
-                btn.disabled = false;
-            }
-        });
-    }
-
-    /**
-     * Safely renders task statistics using DOM nodes and textContent.
-     */
-    function renderTaskMetaStats(metaEl, m) {
-        if (!metaEl) return;
-        metaEl.innerHTML = '';
-
-        const statsSpan = document.createElement('span');
-        statsSpan.textContent = `${m.percentDisplay} (${m.completedDisplay} / ${m.totalDisplay})`;
-        metaEl.appendChild(statsSpan);
-
-        if (m.status === 'downloading' && m.speed > 0) {
-            const speedSpan = document.createElement('span');
-            speedSpan.textContent = ` • ${m.speedDisplay}`;
-            metaEl.appendChild(speedSpan);
-        }
-
-        if (m.eta) {
-            const etaSpan = document.createElement('span');
-            etaSpan.textContent = ` • ${m.eta}`;
-            metaEl.appendChild(etaSpan);
-        }
-
-        if (m.error) {
-            const errSpan = document.createElement('span');
-            errSpan.style.color = '#f87171';
-            errSpan.textContent = ` • ${m.error}`;
-            metaEl.appendChild(errSpan);
-        }
-    }
-
-    /**
-     * Renders or smoothly updates a live task card in the DOM.
-     */
-    function updateOrRenderTaskCard(m) {
-        const container = document.getElementById('nd-downloader-progress-container');
-        if (!container || !m || !m.id) return;
-
-        container.style.display = 'block';
-
-        const isFinished = m.status === 'completed' || m.status === 'complete' || m.percent >= 100;
-        const badgeClass = isFinished
-            ? 'nd-downloader-status-complete'
-            : (m.status === 'error' || m.status === 'failed')
-                ? 'nd-downloader-status-error'
-                : (m.status === 'paused')
-                    ? 'nd-downloader-status-paused'
-                    : 'nd-downloader-status-active';
-
-        const statusLabel = isFinished ? 'COMPLETE' : m.status.toUpperCase();
-        const safeId = escapeHtml(m.id);
-
-        let actionsHtml = '';
-        if (m.status === 'downloading') {
-            actionsHtml += `<button type="button" class="nd-downloader-mini-btn" data-action="pause" data-task-id="${safeId}" title="Pause download">⏸ Pause</button>`;
-        } else if (m.status === 'paused') {
-            actionsHtml += `<button type="button" class="nd-downloader-mini-btn" data-action="resume" data-task-id="${safeId}" title="Resume download">▶ Resume</button>`;
-        }
-        actionsHtml += `<button type="button" class="nd-downloader-mini-btn nd-downloader-mini-btn-danger" data-action="cancel" data-task-id="${safeId}" title="Remove download">✕ Remove</button>`;
-
-        let card = document.getElementById(`nd-downloader-task-${m.id}`);
-        if (!card) {
-            card = document.createElement('div');
-            card.className = 'nd-downloader-task-card';
-            card.id = `nd-downloader-task-${m.id}`;
-            card.setAttribute('data-task-id', m.id);
-            card.innerHTML = `
-                <div class="nd-downloader-task-card-header">
-                    <span class="nd-downloader-task-name"></span>
-                    <span class="nd-downloader-task-status-badge ${badgeClass}">${escapeHtml(statusLabel)}</span>
-                </div>
-                <div class="nd-downloader-progress-bar-bg">
-                    <div class="nd-downloader-progress-bar-fill ${m.status === 'downloading' ? 'active' : ''}" style="width: ${m.percent}%;"></div>
-                </div>
-                <div class="nd-downloader-task-meta">
-                    <div class="nd-downloader-task-meta-stats"></div>
-                    <div class="nd-downloader-task-actions">${actionsHtml}</div>
-                </div>
-            `;
-            const nameEl = card.querySelector('.nd-downloader-task-name');
-            if (nameEl) {
-                nameEl.textContent = '⚡ ' + (m.name || 'Download Task');
-                nameEl.title = m.name || '';
-            }
-            renderTaskMetaStats(card.querySelector('.nd-downloader-task-meta-stats'), m);
-            container.prepend(card);
-        } else {
-            const nameEl = card.querySelector('.nd-downloader-task-name');
-            if (nameEl && m.name) {
-                nameEl.textContent = '⚡ ' + m.name;
-                nameEl.title = m.name;
-            }
-
-            const badgeEl = card.querySelector('.nd-downloader-task-status-badge');
-            if (badgeEl) {
-                badgeEl.className = `nd-downloader-task-status-badge ${badgeClass}`;
-                badgeEl.textContent = statusLabel;
-            }
-
-            const fillEl = card.querySelector('.nd-downloader-progress-bar-fill');
-            if (fillEl) {
-                fillEl.style.width = `${m.percent}%`;
-                if (m.status === 'downloading') {
-                    fillEl.classList.add('active');
-                } else {
-                    fillEl.classList.remove('active');
-                }
-            }
-
-            renderTaskMetaStats(card.querySelector('.nd-downloader-task-meta-stats'), m);
-
-            const actionsEl = card.querySelector('.nd-downloader-task-actions');
-            if (actionsEl) {
-                actionsEl.innerHTML = actionsHtml;
-            }
-        }
-    }
-
-    /**
-     * Checks if there are active downloads when modal is opened and displays them live.
-     */
-    async function checkAndDisplayActiveDownloads(targetFolder) {
-        initProgressContainerHandlers();
-
-        try {
-            const resp = await fetch(getApiUrl('/api/tasks'), {
-                headers: { 'requesttoken': getRequestToken() }
-            });
-            if (!resp.ok) return;
-            const data = await resp.json();
-            if (!data.success || !Array.isArray(data.tasks)) return;
-
-            // Find active, downloading, queued, or paused tasks
-            const activeTasks = data.tasks.filter(t => {
-                const st = (t.status || '').toLowerCase();
-                return st === 'downloading' || st === 'queued' || st === 'paused';
-            });
-
-            if (activeTasks.length > 0) {
-                activeTasks.forEach(t => {
-                    const m = parseTaskMetrics(t);
-                    if (m) updateOrRenderTaskCard(m);
-                });
-
-                // Start polling right away
-                startTaskPolling(activeTasks[0].id, targetFolder);
-            }
-        } catch (e) {
-            console.debug('[ND Downloader] Error checking active downloads:', e);
-        }
-    }
-
-    /**
-     * Polls active task status every 1000ms and updates UI in real-time.
-     */
-    function startTaskPolling(taskId, targetFolder) {
-        if (pollInterval) clearInterval(pollInterval);
-
-        const pollTick = async () => {
-            const container = document.getElementById('nd-downloader-progress-container');
-            if (!container) {
-                if (pollInterval) {
-                    clearInterval(pollInterval);
-                    pollInterval = null;
-                }
-                return;
-            }
-
-            try {
-                const resp = await fetch(getApiUrl('/api/tasks'), {
-                    headers: { 'requesttoken': getRequestToken() }
-                });
-                if (!resp.ok) return;
-                const data = await resp.json();
-                if (!data.success || !Array.isArray(data.tasks)) return;
-
-                const allTasks = data.tasks;
-
-                allTasks.forEach(t => {
-                    const m = parseTaskMetrics(t);
-                    if (!m) return;
-
-                    const isTargetTask = taskId && m.id === taskId;
-                    const isActive = m.status === 'downloading' || m.status === 'queued' || m.status === 'paused';
-                    const cardExists = !!document.getElementById(`nd-downloader-task-${m.id}`);
-
-                    if (isTargetTask || isActive || cardExists) {
-                        updateOrRenderTaskCard(m);
-
-                        // If task just completed
-                        if ((m.status === 'completed' || m.percent >= 100) && !sessionCompletedTasks.has(m.id)) {
-                            sessionCompletedTasks.add(m.id);
-
-                            showToast(`✓ "${m.name}" download complete! Saved to Nextcloud.`, 'success');
-
-                            // Refresh folder in Files view
-                            refreshNextcloudFileList();
-
-                            // Trigger backend rescan
-                            fetch(getApiUrl('/api/scan'), {
-                                method: 'POST',
-                                headers: {
-                                    'Content-Type': 'application/json',
-                                    'requesttoken': getRequestToken(),
-                                },
-                                body: JSON.stringify({ targetFolder: targetFolder || '' }),
-                            }).then(() => {
-                                refreshNextcloudFileList();
-                            }).catch(console.error);
-                        }
-                    }
-                });
-
-            } catch (err) {
-                console.debug('[ND Downloader] Error polling tasks:', err);
-            }
-        };
-
-        pollTick();
-        pollInterval = setInterval(pollTick, 1000);
-    }
-
-    /**
-     * Handles starting a download task directly into Nextcloud storage.
-     */
-    async function handleStartDownload(targetFolder) {
-        const urlInput = document.getElementById('nd-downloader-url-input');
-        const filenameInput = document.getElementById('nd-downloader-filename-input');
-        const startBtn = document.getElementById('nd-downloader-start-btn');
-
-        initProgressContainerHandlers();
-
-        const rawUrl = urlInput.value.trim();
-        const customFilename = filenameInput.value.trim();
-
-        if (!rawUrl) {
-            showToast('Please enter a download link', 'error');
-            urlInput.focus();
-            return;
-        }
-
-        startBtn.disabled = true;
-        startBtn.innerHTML = '<span>Adding task...</span>';
-
-        let bodyPayload = {
-            kind: 'url',
-            url: rawUrl,
-            targetFolder: targetFolder,
-        };
-
-        if (rawUrl.startsWith('magnet:?')) {
-            bodyPayload = {
-                kind: 'magnet',
-                magnet: rawUrl,
-                targetFolder: targetFolder,
-            };
-        }
-
-        if (customFilename) {
-            bodyPayload.filename = customFilename;
-        }
-
-        try {
-            const resp = await fetch(getApiUrl('/api/tasks'), {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'requesttoken': getRequestToken(),
-                },
-                body: JSON.stringify(bodyPayload),
-            });
-
-            const data = await resp.json();
-            if (!resp.ok || !data.success) {
-                throw new Error(data.error || 'Failed to add task to ND Downloader');
-            }
-
-            const rawTask = data.task;
-            const taskId = rawTask?.taskId || rawTask?.id || rawTask?.task?.id || null;
-            activeTaskId = taskId;
-
-            // Clear inputs so user is ready for another download
-            urlInput.value = '';
-            filenameInput.value = '';
-
-            // Reset start button so user can add another download
-            startBtn.disabled = false;
-            startBtn.innerHTML = '<span>⚡ Add Another Download</span>';
-
-            showToast(`Task started! Downloading to ${targetFolder ? '/' + targetFolder : '/'}...`, 'success');
-
-            // Render placeholder card immediately while polling starts
-            if (rawTask) {
-                const initialMetric = parseTaskMetrics(rawTask) || {
-                    id: taskId || ('temp-' + Date.now()),
-                    name: customFilename || (rawUrl.split('?')[0].split('/').pop()) || 'Downloading...',
-                    status: 'downloading',
-                    percent: 0,
-                    percentDisplay: '0%',
-                    completed: 0,
-                    completedDisplay: '0 B',
-                    total: 0,
-                    totalDisplay: 'Calculating size...',
-                    speed: 0,
-                    speedDisplay: '0 B/s',
-                    eta: '',
-                };
-                updateOrRenderTaskCard(initialMetric);
-            }
-
-            // Immediately start live polling
-            startTaskPolling(taskId, targetFolder);
-
-        } catch (err) {
-            showToast(`Error: ${err.message}`, 'error');
-            startBtn.disabled = false;
-            startBtn.innerHTML = '<span>⚡ Start Download</span>';
-        }
-    }
-
-    /**
-     * Loads ND Downloader settings into settings tab.
-     */
-    async function loadSettings() {
-        try {
-            const resp = await fetch(getApiUrl('/api/settings'), {
-                headers: { 'requesttoken': getRequestToken() }
-            });
-            const data = await resp.json();
-            if (data.success) {
-                const endpointInput = document.getElementById('nd-downloader-setting-endpoint');
-                const savedirInput = document.getElementById('nd-downloader-setting-savedir');
-                const tokenInput = document.getElementById('nd-downloader-setting-token');
-                const saveBtn = document.getElementById('nd-downloader-save-settings-btn');
-                const testBtn = document.getElementById('nd-downloader-test-settings-btn');
-                const statusDiv = document.getElementById('nd-downloader-settings-status');
-
-                if (data.isAdmin) {
-                    if (endpointInput) {
-                        endpointInput.value = data.endpoint || '';
-                        endpointInput.disabled = false;
-                    }
-                    if (savedirInput) {
-                        savedirInput.value = data.saveDir || '/downloads';
-                        savedirInput.disabled = false;
-                    }
-                    if (tokenInput) tokenInput.disabled = false;
-                    if (saveBtn) saveBtn.style.display = '';
-                    if (testBtn) testBtn.style.display = '';
-                } else {
-                    if (endpointInput) {
-                        endpointInput.value = '(Administrator only)';
-                        endpointInput.disabled = true;
-                    }
-                    if (savedirInput) {
-                        savedirInput.value = data.saveDir || '/downloads';
-                        savedirInput.disabled = true;
-                    }
-                    if (tokenInput) tokenInput.disabled = true;
-                    if (saveBtn) saveBtn.style.display = 'none';
-                    if (testBtn) testBtn.style.display = 'none';
-                    if (statusDiv) {
-                        statusDiv.style.color = '#888';
-                        statusDiv.textContent = 'Settings can only be configured by administrators.';
-                    }
-                }
-            }
-        } catch (e) {
-            console.warn('[ND Downloader] Error loading settings:', e);
-        }
-    }
-
-    /**
-     * Tests connection to Aria2 RPC server.
-     */
-    async function testSettings() {
-        const statusDiv = document.getElementById('nd-downloader-settings-status');
-        const testBtn = document.getElementById('nd-downloader-test-settings-btn');
-
-        testBtn.disabled = true;
-        statusDiv.innerHTML = '';
-        const testingSpan = document.createElement('span');
-        testingSpan.style.color = '#38bdf8';
-        testingSpan.textContent = 'Testing connection to download server...';
-        statusDiv.appendChild(testingSpan);
-
-        try {
-            const resp = await fetch(getApiUrl('/api/settings/test'), {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'requesttoken': getRequestToken(),
-                }
-            });
-            const data = await resp.json();
-
-            statusDiv.innerHTML = '';
-            if (data.success) {
-                const engine = data.engine?.state || 'ready';
-                const speed = formatSpeed(data.stats?.totalDownloadSpeed || 0);
-                const successSpan = document.createElement('span');
-                successSpan.style.color = '#4ade80';
-                successSpan.textContent = `✓ Connected! Engine state: ${engine} | Current speed: ${speed}`;
-                statusDiv.appendChild(successSpan);
-                showToast('Connection successful!', 'success');
-            } else {
-                const errSpan = document.createElement('span');
-                errSpan.style.color = '#f87171';
-                errSpan.textContent = `✕ Connection failed: ${data.error || 'Cannot reach server'}`;
-                statusDiv.appendChild(errSpan);
-                showToast('Failed to connect to server', 'error');
-            }
-        } catch (err) {
-            statusDiv.innerHTML = '';
-            const errSpan = document.createElement('span');
-            errSpan.style.color = '#f87171';
-            errSpan.textContent = `✕ Error: ${err.message || 'Unknown network error'}`;
-            statusDiv.appendChild(errSpan);
-        } finally {
-            testBtn.disabled = false;
-        }
-    }
-
-    /**
-     * Saves settings back to Nextcloud.
-     */
-    async function saveSettings() {
-        const endpoint = document.getElementById('nd-downloader-setting-endpoint').value.trim();
-        const token = document.getElementById('nd-downloader-setting-token').value.trim();
-        const saveDir = document.getElementById('nd-downloader-setting-savedir').value.trim();
-        const saveBtn = document.getElementById('nd-downloader-save-settings-btn');
-        const statusDiv = document.getElementById('nd-downloader-settings-status');
-
-        saveBtn.disabled = true;
-
-        try {
-            const payload = { endpoint, saveDir };
-            if (token) payload.token = token;
-
-            const resp = await fetch(getApiUrl('/api/settings'), {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'requesttoken': getRequestToken(),
-                },
-                body: JSON.stringify(payload),
-            });
-
-            const data = await resp.json();
-            statusDiv.innerHTML = '';
-            if (data.success) {
-                const successSpan = document.createElement('span');
-                successSpan.style.color = '#4ade80';
-                successSpan.textContent = '✓ Settings saved successfully!';
-                statusDiv.appendChild(successSpan);
-                showToast('Settings saved!', 'success');
-            } else {
-                const errSpan = document.createElement('span');
-                errSpan.style.color = '#f87171';
-                errSpan.textContent = `✕ Error: ${data.error || 'Failed to save settings'}`;
-                statusDiv.appendChild(errSpan);
-            }
-        } catch (err) {
-            statusDiv.innerHTML = '';
-            const errSpan = document.createElement('span');
-            errSpan.style.color = '#f87171';
-            errSpan.textContent = `✕ Error: ${err.message || 'Unknown network error'}`;
-            statusDiv.appendChild(errSpan);
-        } finally {
-            saveBtn.disabled = false;
-        }
-    }
-
-    /**
-     * Registers entry in Nextcloud Files "+ New" menu (Vue scope).
-     */
     function registerInNewFileMenu() {
+        if (newFileMenuRegistered) return true;
         try {
             const menu = window._nc_newfilemenu || window._nc_files_scope?.v4_0?.newFileMenu;
-            if (menu && typeof menu.registerEntry === 'function') {
-                if (menu.getEntryIndex('nd-download') === -1) {
-                    menu.registerEntry({
-                        id: 'nd-download',
-                        displayName: 'Download with ND',
-                        iconSvgInline: ND_SVG_ICON,
-                        order: 35,
-                        category: 1, // CreateNew
-                        handler: function (destination) {
-                            const dir = (destination && destination.path) ? destination.path.replace(/^\/+/, '') : getCurrentFolder();
-                            openNdModal(dir);
-                        }
-                    });
-                    console.log('[ND Downloader] Successfully registered into newFileMenu');
-                    return true;
-                }
+            if (!menu || typeof menu.registerEntry !== 'function') return false;
+            if (typeof menu.getEntryIndex === 'function' && menu.getEntryIndex('nd-download') !== -1) {
+                newFileMenuRegistered = true;
+                return true;
             }
-        } catch (e) {
-            console.debug('[ND Downloader] Error registering in newFileMenu:', e);
+            menu.registerEntry({
+                id: 'nd-download',
+                displayName: 'Download with ND',
+                iconSvgInline: ND_SVG_ICON,
+                order: 35,
+                category: 1,
+                handler: (destination) => {
+                    const dir = destination && destination.path ? destination.path.replace(/^\/+/, '') : getCurrentFolder();
+                    openNdModal(dir);
+                }
+            });
+            newFileMenuRegistered = true;
+            console.log('[ND Downloader] Registered in the Files new-file menu.');
+            return true;
+        } catch (error) {
+            console.debug('[ND Downloader] Could not register in the Files new-file menu:', error);
+            return false;
         }
-        return false;
     }
 
-    /**
-     * Global drag & drop listener on Files view.
-     */
     function attachGlobalDropListener() {
-        window.addEventListener('dragover', (e) => {
-            const types = e.dataTransfer?.types || [];
-            if (types.includes('text/uri-list') || types.includes('text/plain')) {
-                e.preventDefault();
-            }
+        window.addEventListener('dragover', (event) => {
+            const items = Array.from(event.dataTransfer?.items || []);
+            const torrentDragged = items.some((item) => {
+                if (item.kind !== 'file') return false;
+                const file = item.getAsFile();
+                return !!file && /\.torrent$/i.test(file.name || '');
+            });
+            const types = Array.from(event.dataTransfer?.types || []);
+            if (torrentDragged || types.includes('text/uri-list') || types.includes('text/plain')) event.preventDefault();
         });
-
-        window.addEventListener('drop', (e) => {
-            // Ignore if dropped inside an existing input/textarea
-            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
-
-            const text = e.dataTransfer?.getData('text/uri-list') || e.dataTransfer?.getData('text/plain');
-            if (text && (text.startsWith('http://') || text.startsWith('https://') || text.startsWith('magnet:?'))) {
-                e.preventDefault();
-                openNdModal(getCurrentFolder());
-                setTimeout(() => {
-                    const urlInput = document.getElementById('nd-downloader-url-input');
-                    if (urlInput) {
-                        urlInput.value = text.trim();
-                        urlInput.focus();
-                    }
-                }, 100);
+        window.addEventListener('drop', (event) => {
+            if (event.target.closest('input, textarea, button, .nd-downloader-modal')) return;
+            const file = event.dataTransfer?.files?.[0];
+            if (file && /\.torrent$/i.test(file.name || '')) {
+                event.preventDefault();
+                openNdModal(getCurrentFolder(), file);
+                return;
+            }
+            const text = event.dataTransfer?.getData('text/uri-list') || event.dataTransfer?.getData('text/plain') || '';
+            const firstLine = String(text).split(/\r?\n/).map((line) => line.trim()).find((line) => line && !line.startsWith('#')) || '';
+            if (/^(https?|ftp):\/\//i.test(firstLine) || /^magnet:\?/i.test(firstLine)) {
+                event.preventDefault();
+                openNdModal(getCurrentFolder(), null, firstLine);
             }
         });
     }
@@ -1007,16 +849,13 @@
     function init() {
         registerInNewFileMenu();
         let attempts = 0;
-        const regInterval = setInterval(() => {
-            attempts++;
-            if (registerInNewFileMenu() || attempts > 30) clearInterval(regInterval);
+        const registrationTimer = window.setInterval(() => {
+            attempts += 1;
+            if (registerInNewFileMenu() || attempts >= 30) window.clearInterval(registrationTimer);
         }, 300);
         attachGlobalDropListener();
     }
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', init);
-    } else {
-        init();
-    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
 })();
