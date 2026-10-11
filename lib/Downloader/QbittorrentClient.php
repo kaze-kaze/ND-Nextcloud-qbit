@@ -8,6 +8,11 @@ use InvalidArgumentException;
 use RuntimeException;
 
 final class QbittorrentClient extends AbstractDownloaderClient {
+	private const MINIMUM_CLIENT_MAJOR_VERSION = 5;
+	private const MINIMUM_CLIENT_MINOR_VERSION = 2;
+	private const MAX_ETA = 8640000;
+	private const PAUSED_STATES = ['pausedDL', 'pausedUP', 'stoppedDL', 'stoppedUP'];
+
 	private ?string $sessionCookie = null;
 	private ?string $sessionEndpoint = null;
 
@@ -17,12 +22,21 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 
 	public function testConnection(): array {
 		$clientResponse = $this->apiRequest('GET', 'app/version');
-		$apiResponse = $this->apiRequest('GET', 'app/webapiVersion');
 		$this->expectSuccess($clientResponse, 'qBittorrent client version check');
-		$this->expectSuccess($apiResponse, 'qBittorrent Web API version check');
 		$clientVersion = trim($clientResponse['body']);
+		if ($clientVersion === '' || strlen($clientVersion) > 128) {
+			throw new RuntimeException('qBittorrent returned an invalid version');
+		}
+		// The supported batch includeFiles and API-key/SID authentication contract requires qBittorrent 5.2+.
+		if (!preg_match('/^v?(\d+)\.(\d+)(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?$/D', $clientVersion, $versionParts)
+			|| (int)$versionParts[1] < self::MINIMUM_CLIENT_MAJOR_VERSION
+			|| ((int)$versionParts[1] === self::MINIMUM_CLIENT_MAJOR_VERSION && (int)$versionParts[2] < self::MINIMUM_CLIENT_MINOR_VERSION)) {
+			throw new RuntimeException('qBittorrent 5.2 or newer is required');
+		}
+		$apiResponse = $this->apiRequest('GET', 'app/webapiVersion');
+		$this->expectSuccess($apiResponse, 'qBittorrent Web API version check');
 		$apiVersion = trim($apiResponse['body']);
-		if ($clientVersion === '' || strlen($clientVersion) > 128 || $apiVersion === '' || strlen($apiVersion) > 128) {
+		if ($apiVersion === '' || strlen($apiVersion) > 128) {
 			throw new RuntimeException('qBittorrent returned an invalid version');
 		}
 		return ['success' => true, 'version' => $clientVersion, 'webapiVersion' => $apiVersion];
@@ -263,15 +277,16 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 			];
 		}
 
-		$uploadStates = ['uploading', 'stalledUP', 'queuedUP', 'forcedUP', 'pausedUP'];
+		$uploadStates = ['uploading', 'stalledUP', 'queuedUP', 'forcedUP'];
+		$completedStates = [...$uploadStates, 'pausedUP', 'stoppedUP'];
 		$seeding = in_array($rawStatus, $uploadStates, true);
 		$allSelectedComplete = $selectedCount > 0 && $selectedCount === $selectedCompleteCount;
-		$downloadComplete = $seeding && $allSelectedComplete;
+		$downloadComplete = in_array($rawStatus, $completedStates, true) && $allSelectedComplete;
 		$status = $this->normalizeState($rawStatus, $downloadComplete);
 		$progress = $selectedCount === 0 ? 0.0 : ($selectedBytes > 0 ? min(1.0, $doneBytes / $selectedBytes) : ($downloadComplete ? 1.0 : 0.0));
-		$eta = $this->positiveInt($info['eta'] ?? 0);
-		if ($eta === PHP_INT_MAX || $eta < 0) {
-			$eta = 0;
+		$eta = $this->asInteger($info['eta'] ?? 0);
+		if ($eta === self::MAX_ETA || $eta === PHP_INT_MAX) {
+			$eta = -1;
 		}
 		$hash = strtolower((string)($info['hash'] ?? $backendId));
 		$error = in_array($rawStatus, ['error', 'missingFiles'], true) ? $rawStatus : null;
@@ -287,14 +302,15 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 			'bytesDone' => $selectedCount > 0 ? $doneBytes : $this->asInteger($info['completed'] ?? 0),
 			'speedBps' => $this->asInteger($info['dlspeed'] ?? 0),
 			'uploadSpeedBps' => $this->asInteger($info['upspeed'] ?? 0),
-			'etaSec' => $eta > 0 ? $eta : null,
+			'etaSec' => $eta === -1 ? -1 : ($eta > 0 ? $eta : null),
 			'saveDir' => $saveDir,
 			'files' => $files,
 			'rawStatus' => $rawStatus,
 			'followedBy' => [],
 			'infoHash' => preg_match('/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/D', $hash) ? $hash : null,
-			'canPause' => !in_array($rawStatus, ['pausedDL', 'pausedUP', 'error', 'missingFiles', 'unknown'], true),
-			'canResume' => in_array($rawStatus, ['pausedDL', 'pausedUP'], true),
+			'canPause' => !in_array($rawStatus, self::PAUSED_STATES, true)
+				&& !in_array($rawStatus, ['error', 'missingFiles', 'unknown'], true),
+			'canResume' => in_array($rawStatus, self::PAUSED_STATES, true),
 			'error' => $error,
 		];
 	}
@@ -306,10 +322,10 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 		if ($state === 'moving') {
 			return 'moving';
 		}
-		if ($state === 'metaDL') {
+		if (in_array($state, ['metaDL', 'forcedMetaDL'], true)) {
 			return 'metadata';
 		}
-		if (in_array($state, ['pausedDL', 'pausedUP'], true)) {
+		if (in_array($state, self::PAUSED_STATES, true)) {
 			return 'paused';
 		}
 		if (str_starts_with($state, 'queued')) {

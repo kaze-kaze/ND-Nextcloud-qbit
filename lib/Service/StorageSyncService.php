@@ -782,14 +782,15 @@ class StorageSyncService {
         for ($attempt = 0; $attempt < 20; $attempt++) {
             $rootName = (string)$manifest['rootName'];
             if ($targetFolder->nodeExists($rootName)) {
-                $node = $targetFolder->get($rootName);
-                if (!$node instanceof Folder) {
+                if ($manifest['rootFolderId'] === null) {
                     if (!$create) {
                         return null;
                     }
-                    throw new RuntimeException('Destination path is already occupied');
+                    $this->replanUnwrittenTaskRoot($targetFolder, $manifest);
+                    continue;
                 }
-                if ($manifest['rootFolderId'] === null) {
+                $node = $targetFolder->get($rootName);
+                if (!$node instanceof Folder) {
                     if (!$create) {
                         return null;
                     }
@@ -819,6 +820,24 @@ class StorageSyncService {
         }
 
         throw new RuntimeException('Unable to reserve the task destination folder');
+    }
+
+    private function replanUnwrittenTaskRoot(Folder $targetFolder, array &$manifest): void {
+        foreach ($manifest['files'] as $entry) {
+            if (($entry['tempId'] ?? null) !== null || ($entry['destinationId'] ?? null) !== null
+                || !in_array($entry['status'] ?? null, ['planned', 'failed'], true)) {
+                throw new RuntimeException('Destination path is already occupied');
+            }
+        }
+
+        // The unrecorded root may belong to the user. Leave it untouched and
+        // persist all replacement paths before creating any new destination node.
+        $manifest['rootName'] = $this->chooseAvailableName($targetFolder, (string)$manifest['rootBase']);
+        foreach ($manifest['files'] as &$entry) {
+            $entry['targetSegments'] = array_merge([$manifest['rootName']], $entry['pathUnderRoot']);
+        }
+        unset($entry);
+        $this->persistManifest((string)$manifest['taskId'], $manifest);
     }
 
     private function resolveFolder(Folder $userFolder, string $path, bool $create): ?Folder {

@@ -198,9 +198,17 @@ class TaskService {
             if ($deleteFiles && empty($data['files']) && empty($record['source_manifest'])) {
                 throw new TaskException('Cannot delete source files without a verified file manifest');
             }
-            $this->tasks->updateTask($id, ['delete_pending' => true, 'delete_files' => $deleteFiles]);
+            $this->tasks->updateTask($id, ['delete_pending' => true, 'delete_files' => $deleteFiles,
+                'import_error' => '', 'retry_count' => 0, 'next_attempt' => 0]);
+            // Removal has its own retry lifecycle, independent of a previous import failure.
+            $this->jobs->add(ImportTaskJob::class, ['taskId' => $id]);
             $record = $this->tasks->getTask($id);
-            $this->finishRemoval($record);
+            try {
+                $this->finishRemoval($record);
+            } catch (\Throwable $e) {
+                $this->tasks->updateTask($id, ['import_error' => $this->safeError($e)]);
+                $this->logger->warning('Download removal will be retried', ['app' => 'nddownloader', 'task' => $id]);
+            }
             return $this->tasks->getTask($id) === null;
         });
     }
@@ -219,7 +227,13 @@ class TaskService {
                     return;
                 }
                 if ($record['delete_pending']) {
-                    $this->finishRemoval($record);
+                    try {
+                        $this->finishRemoval($record);
+                    } catch (\Throwable $e) {
+                        $attempts = (int)$record['retry_count'] + 1;
+                        $this->tasks->updateTask($id, ['import_error' => $this->safeError($e),
+                            'retry_count' => $attempts, 'next_attempt' => time() + min(3600, 60 * (2 ** min($attempts, 6)))]);
+                    }
                     return;
                 }
                 if ($record['import_state'] === 'imported') {

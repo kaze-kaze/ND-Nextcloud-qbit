@@ -38,6 +38,28 @@ class DownloaderClientTest {
 		assert(str_ends_with($client->requests[1]['url'], '/api/v2/app/webapiVersion'));
 	}
 
+	public function testQbittorrentConnectionRequiresVersion52OrNewer(): void {
+		$minimumClient = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => 'v5.2.0', 'headers' => []],
+			['status' => 200, 'body' => '2.14.1', 'headers' => []],
+		]);
+		$minimumResult = $this->qbittorrent($minimumClient, ['secret' => 'api-key'])->testConnection();
+		assert($minimumResult['success'] === true);
+		assert($minimumResult['version'] === 'v5.2.0');
+		assert(count($minimumClient->requests) === 2);
+
+		$unsupportedClient = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => 'v5.1.9', 'headers' => []],
+		]);
+		try {
+			$this->qbittorrent($unsupportedClient, ['secret' => 'api-key'])->testConnection();
+			throw new \Exception('Expected qBittorrent versions below 5.2 to be rejected');
+		} catch (RuntimeException $e) {
+			assert(str_contains($e->getMessage(), 'qBittorrent 5.2 or newer is required'));
+		}
+		assert(count($unsupportedClient->requests) === 1);
+	}
+
 	public function testQbittorrentLoginAccepts204AndReusesDynamicQbtSidCookie(): void {
 		$client = new DownloaderClientTestHttpClient([
 			['status' => 204, 'body' => '', 'headers' => ['Set-Cookie' => 'QBT_SID_8080=REDACTED; Path=/; HttpOnly; SameSite=Lax']],
@@ -91,8 +113,90 @@ class DownloaderClientTest {
 		assert($tasks[$hash]['files'][1]['path'] === '/downloads/task-source/Example torrent/skipped.bin');
 		assert($tasks[$hash]['bytesTotal'] === 100);
 		assert($tasks[$hash]['bytesDone'] === 70);
+		assert($tasks[$hash]['etaSec'] === 12);
 		assert($tasks[$hash]['files'][0]['selected'] === true);
 		assert($tasks[$hash]['files'][1]['selected'] === false);
+	}
+
+	public function testQbittorrentStoppedUploadIsCompleteAndUnknownEtaIsNormalized(): void {
+		$hash = str_repeat('c', 40);
+		$client = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => json_encode([[
+				'hash' => $hash,
+				'name' => 'Stopped torrent',
+				'save_path' => '/downloads/task-source',
+				'state' => 'stoppedUP',
+				'size' => '30',
+				'completed' => '10',
+				'dlspeed' => 0,
+				'upspeed' => 0,
+				'eta' => '8640000',
+				'files' => [
+					['name' => 'Stopped torrent/selected.bin', 'size' => 10, 'progress' => 1, 'priority' => 1],
+					['name' => 'Stopped torrent/skipped.bin', 'size' => 20, 'progress' => 0, 'priority' => 0],
+				],
+			]], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		$downloader = $this->qbittorrent($client, ['secret' => 'api-key']);
+
+		$tasks = $downloader->fetchTasks([$hash]);
+		$task = $tasks[$hash];
+
+		assert($task['status'] === 'paused');
+		assert($task['downloadComplete'] === true);
+		assert($task['seeding'] === false);
+		assert((float)$task['progress'] === 1.0);
+		assert($task['bytesTotal'] === 10);
+		assert($task['bytesDone'] === 10);
+		assert($task['etaSec'] === -1);
+		assert($task['canPause'] === false);
+		assert($task['canResume'] === true);
+	}
+
+	public function testQbittorrentNativePausedAndMetadataStates(): void {
+		$hashes = [
+			'stoppedDL' => str_repeat('1', 40),
+			'pausedDL' => str_repeat('2', 40),
+			'pausedUP' => str_repeat('3', 40),
+			'forcedMetaDL' => str_repeat('4', 40),
+		];
+		$items = [];
+		foreach ($hashes as $state => $hash) {
+			$complete = $state === 'pausedUP';
+			$items[] = [
+				'hash' => $hash,
+				'name' => $state . ' torrent',
+				'save_path' => '/downloads/task-source',
+				'state' => $state,
+				'eta' => '8640000',
+				'files' => [[
+					'name' => $state . ' torrent/file.bin',
+					'size' => 10,
+					'progress' => $complete ? 1 : 0.4,
+					'priority' => 1,
+				]],
+			];
+		}
+		$client = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => json_encode($items, JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		$tasks = $this->qbittorrent($client, ['secret' => 'api-key'])->fetchTasks(array_values($hashes));
+
+		foreach (['stoppedDL', 'pausedDL', 'pausedUP'] as $state) {
+			$task = $tasks[$hashes[$state]];
+			assert($task['status'] === 'paused');
+			assert($task['canPause'] === false);
+			assert($task['canResume'] === true);
+			assert($task['etaSec'] === -1);
+		}
+		assert($tasks[$hashes['stoppedDL']]['downloadComplete'] === false);
+		assert($tasks[$hashes['stoppedDL']]['seeding'] === false);
+		assert($tasks[$hashes['pausedDL']]['downloadComplete'] === false);
+		assert($tasks[$hashes['pausedUP']]['downloadComplete'] === true);
+		assert($tasks[$hashes['pausedUP']]['seeding'] === false);
+		assert($tasks[$hashes['forcedMetaDL']]['status'] === 'metadata');
+		assert($tasks[$hashes['forcedMetaDL']]['downloadComplete'] === false);
+		assert($tasks[$hashes['forcedMetaDL']]['canResume'] === false);
 	}
 
 	public function testQbittorrentAddAccepts204AndDisablesAutoManagement(): void {
@@ -179,6 +283,92 @@ class DownloaderClientTest {
 			throw new \Exception('Expected aria2 authentication error');
 		} catch (RuntimeException $e) {
 			assert(str_contains($e->getMessage(), 'authentication failed'));
+		}
+	}
+
+	public function testAria2MissingTaskInHttp400RpcErrorIsReportedAsMissing(): void {
+		$gid = '1234567890abcdef';
+		$client = new DownloaderClientTestHttpClient([
+			['status' => 400, 'body' => json_encode([
+				'jsonrpc' => '2.0',
+				'id' => 'test',
+				'error' => ['code' => 1, 'message' => 'GID#' . $gid . ' not found'],
+			], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		$downloader = $this->aria2($client);
+
+		assert($downloader->fetchTask($gid) === null);
+		assert(count($client->requests) === 1);
+	}
+
+	public function testAria2RemoveAcceptsOnlyExplicitHttp400MissingGid(): void {
+		$gid = '1234567890abcdef';
+		$client = new DownloaderClientTestHttpClient([
+			['status' => 400, 'body' => json_encode([
+				'jsonrpc' => '2.0',
+				'id' => 'test',
+				'error' => ['code' => 1, 'message' => 'GID#' . $gid . ' not found'],
+			], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		$downloader = $this->aria2($client);
+
+		$downloader->remove($gid);
+		assert(count($client->requests) === 1);
+		$rpc = json_decode($client->requests[0]['options']['body'], true, 32, JSON_THROW_ON_ERROR);
+		assert($rpc['method'] === 'aria2.tellStatus');
+	}
+
+	public function testAria2RemovalSelectsRpcByTaskState(): void {
+		$states = ['complete', 'error', 'removed', 'active', 'waiting', 'paused'];
+		$responses = [];
+		$expectedMethods = [];
+		foreach ($states as $index => $state) {
+			$gid = sprintf('%016x', $index + 1);
+			$responses[] = ['status' => 200, 'body' => json_encode([
+				'result' => ['gid' => $gid, 'status' => $state],
+			], JSON_THROW_ON_ERROR), 'headers' => []];
+			$removeMethod = in_array($state, ['active', 'waiting', 'paused'], true)
+				? 'aria2.remove'
+				: 'aria2.removeDownloadResult';
+			$responses[] = ['status' => 200, 'body' => json_encode(['result' => $gid], JSON_THROW_ON_ERROR), 'headers' => []];
+			$expectedMethods[] = 'aria2.tellStatus';
+			$expectedMethods[] = $removeMethod;
+		}
+		$client = new DownloaderClientTestHttpClient($responses);
+		$downloader = $this->aria2($client);
+
+		foreach ($states as $index => $_state) {
+			$downloader->remove(sprintf('%016x', $index + 1));
+		}
+
+		$actualMethods = [];
+		foreach ($client->requests as $request) {
+			$rpc = json_decode($request['options']['body'], true, 32, JSON_THROW_ON_ERROR);
+			$actualMethods[] = $rpc['method'];
+		}
+		assert($actualMethods === $expectedMethods);
+	}
+
+	public function testAria2RemovalPreservesHttp400RpcErrorInsteadOfHttpStatus(): void {
+		$gid = '1234567890abcdef';
+		$client = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => json_encode([
+				'result' => ['gid' => $gid, 'status' => 'complete'],
+			], JSON_THROW_ON_ERROR), 'headers' => []],
+			['status' => 400, 'body' => json_encode([
+				'jsonrpc' => '2.0',
+				'id' => 'test',
+				'error' => ['code' => 1, 'message' => 'Cannot remove download result'],
+			], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		$downloader = $this->aria2($client);
+
+		try {
+			$downloader->remove($gid);
+			throw new \Exception('Expected aria2 JSON-RPC removal error');
+		} catch (RuntimeException $e) {
+			assert(str_contains($e->getMessage(), 'Cannot remove download result'));
+			assert(!str_contains($e->getMessage(), 'HTTP status 400'));
 		}
 	}
 

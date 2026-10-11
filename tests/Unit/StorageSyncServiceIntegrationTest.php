@@ -196,6 +196,146 @@ class StorageSyncServiceIntegrationTest {
 		}
 	}
 
+	public function testRetryRecoversWhenRootFolderIdWasNotPersisted(): void {
+		$this->assertRootCreationCrashRecovers(false);
+	}
+
+	public function testRootCreationCrashRecoveryPreservesUnownedUserContent(): void {
+		$this->assertRootCreationCrashRecovers(true);
+	}
+
+	private function assertRootCreationCrashRecovers(bool $withUserContent): void {
+		$fixture = $this->createFixture(taskId: 'task-root-crash-1');
+		try {
+			$contents = ['bundle/first.txt' => 'first payload', 'bundle/nested/second.txt' => 'second payload'];
+			$files = [];
+			foreach ($contents as $path => $content) {
+				$this->writeSource($fixture, $path, $content);
+				$files[] = $this->taskFile($fixture, $path, strlen($content));
+			}
+			$task = $this->task($fixture, $files, 'bundle');
+			$durableManifest = null;
+			$interrupted = false;
+			$fixture['tasks']->onUpdate = static function (string $taskId, array $fields, InMemoryTaskOwnershipService $tasks) use (&$durableManifest, &$interrupted): void {
+				if (!isset($fields['import_manifest'])) {
+					return;
+				}
+				$manifest = json_decode($fields['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+				if ($manifest['rootFolderId'] === null) {
+					$durableManifest = $fields['import_manifest'];
+					return;
+				}
+				// The fake applies updates before this hook. Restore the last durable journal,
+				// including during error handling, to model a crash before the ID is committed.
+				assert(is_string($durableManifest));
+				$tasks->records[$taskId]['import_manifest'] = $durableManifest;
+				$interrupted = true;
+				throw new RuntimeException('Simulated interruption before persisting root folder ID');
+			};
+
+			$first = $fixture['service']->syncCompletedTask($fixture['userId'], $task, 'Downloads');
+			assert($interrupted && $first['synced'] === false, 'The root creation crash must be exercised');
+			$before = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+			assert($before['rootFolderId'] === null);
+			$downloads = $fixture['userRoot']->get('Downloads');
+			assert($downloads instanceof Folder);
+			$unownedRoot = $downloads->get('bundle');
+			assert($unownedRoot instanceof Folder);
+			assert($unownedRoot->getChildren() === [], 'No import file may be created before persisting the root ID');
+			if ($withUserContent) {
+				$this->putVfsFile($unownedRoot->newFile('first.txt'), 'user content must survive');
+				// An older failed retry may have recorded failure without creating any file.
+				$firstFileId = array_key_first($before['files']);
+				$before['files'][$firstFileId]['status'] = 'failed';
+				$fixture['tasks']->records[$fixture['taskId']]['import_manifest'] = json_encode($before, JSON_THROW_ON_ERROR);
+			}
+			$existingNames = $unownedRoot->getChildren();
+			$reservedRoot = $downloads->newFolder('bundle (1)');
+			$replanned = false;
+			$fixture['tasks']->onUpdate = static function (string $taskId, array $fields) use (&$replanned, $downloads, $before): void {
+				if (!isset($fields['import_manifest'])) {
+					return;
+				}
+				$manifest = json_decode($fields['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+				if ($manifest['rootName'] !== $before['rootName'] && $manifest['rootFolderId'] === null) {
+					assert(!$downloads->nodeExists($manifest['rootName']), 'Persist the new plan before creating its root');
+					foreach ($manifest['files'] as $fileId => $file) {
+						assert($file['targetSegments'] === array_merge([$manifest['rootName']], $file['pathUnderRoot']));
+						assert($file['source'] === $before['files'][$fileId]['source'], 'Replanning must preserve source signatures');
+						assert($file['tempId'] === null && $file['destinationId'] === null);
+					}
+					$replanned = true;
+				}
+			};
+
+			$second = $fixture['service']->syncCompletedTask($fixture['userId'], $task, 'Downloads');
+			assert($second['synced'] === true, $second['message'] ?? 'Retry should import into a new root');
+			assert($replanned, 'Retry must persist a replacement root plan');
+			assert($second['destination'] === 'Downloads/bundle (2)');
+			assert($second['fileName'] === 'bundle (2)');
+			assert($downloads->get('bundle') === $unownedRoot, 'Never replace the root whose ownership was not recorded');
+			assert($unownedRoot->getChildren() === $existingNames, 'Never import into or remove the unowned root');
+			assert($downloads->get('bundle (1)') === $reservedRoot);
+			assert($reservedRoot->getChildren() === []);
+			if ($withUserContent) {
+				assert($this->vfsFile($unownedRoot, 'first.txt')->getContent() === 'user content must survive');
+			}
+			foreach ($contents as $path => $content) {
+				$destination = 'Downloads/bundle (2)/' . substr($path, strlen('bundle/'));
+				assert($this->vfsFile($fixture['userRoot'], $destination)->getContent() === $content);
+				assert(file_exists($fixture['sourceLocalDir'] . '/' . $path));
+			}
+			$after = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+			assert($after['rootFolderId'] === (string)$downloads->get('bundle (2)')->getId());
+			assert($fixture['tasks']->records[$fixture['taskId']]['destination'] === $second['destination']);
+			foreach ($after['files'] as $entry) {
+				assert($entry['status'] === 'imported');
+				assert($entry['targetSegments'][0] === 'bundle (2)');
+			}
+
+			$fixture['tasks']->onUpdate = null;
+			$third = $fixture['service']->syncCompletedTask($fixture['userId'], $task, 'Downloads');
+			assert($third['synced'] === true && $third['destination'] === $second['destination']);
+			assert($third['files'] === $second['files'], 'A completed retry must reuse the same destinations');
+			assert($fixture['tasks']->records[$fixture['taskId']]['import_manifest'] === json_encode($after, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+			assert(!$downloads->nodeExists('bundle (3)'), 'A completed retry must not create another root');
+		} finally {
+			$fixture['tasks']->onUpdate = null;
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	public function testUnrecordedRootCannotBeReplannedAfterFileCreation(): void {
+		$fixture = $this->createFixture(taskId: 'task-root-progress-1');
+		try {
+			$content = 'partially imported payload';
+			$this->writeSource($fixture, 'bundle/nested/file.txt', $content);
+			$task = $this->task($fixture, [$this->taskFile($fixture, 'bundle/nested/file.txt', strlen($content))], 'bundle');
+			File::$simulatePartialWriteFailure = true;
+			$first = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+			assert($first['synced'] === false);
+			$manifest = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+			$entry = reset($manifest['files']);
+			assert($entry['tempId'] !== null && $entry['status'] === 'failed');
+			$temp = $this->vfsFile($fixture['userRoot'], 'bundle/nested/' . $entry['tempName']);
+			$partialContent = $temp->getContent();
+			// A journal with file progress but no root identity is ambiguous, not a fresh plan.
+			$manifest['rootFolderId'] = null;
+			$fixture['tasks']->records[$fixture['taskId']]['import_manifest'] = json_encode($manifest, JSON_THROW_ON_ERROR);
+
+			$retry = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+			assert($retry['synced'] === false && $retry['error'] === 'destination_conflict');
+			assert(!$fixture['userRoot']->nodeExists('bundle (1)'), 'Recorded file progress prevents root replanning');
+			assert($temp->getContent() === $partialContent, 'Ambiguous progress must not be overwritten');
+			$after = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+			assert($after['rootName'] === $manifest['rootName']);
+			assert(reset($after['files'])['tempId'] === $entry['tempId']);
+		} finally {
+			File::$simulatePartialWriteFailure = false;
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
 	public function testImportsZeroByteFileAndPreservesEmptySource(): void {
 		$fixture = $this->createFixture(taskId: 'task-empty-1');
 		try {

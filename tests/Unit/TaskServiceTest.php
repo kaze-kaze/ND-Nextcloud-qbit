@@ -333,6 +333,38 @@ class TaskServiceTest {
         assert($fixture['storage']->nextcloudFiles['alice/Movies/example.bin'] === 'already imported');
     }
 
+    public function testFailedRemovalResetsImportBackoffAndQueuesAnIndependentRetry(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, recordChanges: [
+            'import_state' => 'failed', 'retry_count' => 8, 'next_attempt' => time() + 3600,
+        ]);
+        $fixture['aria2']->removeException = new RuntimeException('Temporary removal failure');
+
+        assert($fixture['service']->remove('alice', $record['task_id'], false) === false);
+        $pending = $fixture['repository']->getTask($record['task_id']);
+        assert($pending['delete_pending'] === true);
+        assert($pending['retry_count'] === 0);
+        assert($pending['next_attempt'] === 0);
+        assert($pending['import_error'] === 'Temporary removal failure');
+        assert(end($fixture['jobs']->jobs)['arguments'] === ['taskId' => $record['task_id']]);
+        assert($fixture['storage']->deletedSources === []);
+
+        $before = time();
+        $fixture['service']->process($record['task_id']);
+        $retried = $fixture['repository']->getTask($record['task_id']);
+        assert(count($fixture['aria2']->removeCalls) === 2);
+        assert($retried['retry_count'] === 1);
+        assert($retried['next_attempt'] >= $before + 120);
+        assert($retried['next_attempt'] <= time() + 120);
+        assert($fixture['storage']->syncCalls === []);
+
+        $fixture['aria2']->removeException = null;
+        $fixture['repository']->updateTask($record['task_id'], ['next_attempt' => 0]);
+        $fixture['service']->process($record['task_id']);
+        assert($fixture['repository']->getTask($record['task_id']) === null);
+        assert($fixture['storage']->deletedSources === []);
+    }
+
     public function testSourceFilesAreDeletedOnlyAfterBackendRemovalIsConfirmed(): void {
         $fixture = $this->createFixture();
         $record = $this->seedTask($fixture, remoteChanges: [
@@ -559,6 +591,7 @@ class TaskServiceTestDownloader implements DownloaderInterface {
     public ?string $submitSaveDir = null;
     public ?string $lastSubmittedBackendId = null;
     public bool $keepAfterRemove = false;
+    public ?RuntimeException $removeException = null;
 
     private int $nextId = 0;
 
@@ -636,6 +669,9 @@ class TaskServiceTestDownloader implements DownloaderInterface {
 
     public function remove(string $backendId): void {
         $this->removeCalls[] = $backendId;
+        if ($this->removeException !== null) {
+            throw $this->removeException;
+        }
         if (!$this->keepAfterRemove) {
             unset($this->tasks[$backendId]);
         }

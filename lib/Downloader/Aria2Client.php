@@ -122,12 +122,34 @@ final class Aria2Client extends AbstractDownloaderClient {
 	public function remove(string $backendId): void {
 		$backendId = $this->id($backendId, '/^[a-f0-9]{16}$/iD');
 		try {
-			$this->rpc('aria2.remove', [$backendId]);
+			$status = $this->rpc('aria2.tellStatus', [$backendId, ['gid', 'status']]);
 		} catch (Aria2RpcException $e) {
-			if (!$this->isMissingGidError($e)) {
+			if ($this->isMissingGidError($e)) {
+				return;
+			}
+			throw $e;
+		}
+		if (!is_array($status) || !is_string($status['status'] ?? null)) {
+			throw new RuntimeException('aria2.tellStatus returned an unexpected task state');
+		}
+
+		$taskState = $status['status'];
+		if (in_array($taskState, ['active', 'waiting', 'paused'], true)) {
+			try {
+				$this->rpc('aria2.remove', [$backendId]);
+			} catch (Aria2RpcException $e) {
+				if ($this->isMissingGidError($e)) {
+					return;
+				}
 				throw $e;
 			}
+			return;
 		}
+
+		if (!in_array($taskState, ['complete', 'error', 'removed'], true)) {
+			throw new RuntimeException('aria2 task has an unsupported state for removal');
+		}
+
 		try {
 			$this->rpc('aria2.removeDownloadResult', [$backendId]);
 		} catch (Aria2RpcException $e) {
@@ -205,7 +227,20 @@ final class Aria2Client extends AbstractDownloaderClient {
 			'headers' => ['Content-Type' => 'application/json', 'Accept' => 'application/json'],
 			'body' => $body,
 		]);
-		$data = $this->json($response, 'aria2 JSON-RPC request');
+		try {
+			$data = json_decode($response['body'], true, 64, JSON_THROW_ON_ERROR);
+		} catch (\JsonException $e) {
+			if ($response['status'] < 200 || $response['status'] >= 300) {
+				throw new RuntimeException('aria2 JSON-RPC request failed with HTTP status ' . $response['status']);
+			}
+			throw new RuntimeException('aria2 JSON-RPC response returned invalid JSON', 0, $e);
+		}
+		if (!is_array($data)) {
+			if ($response['status'] < 200 || $response['status'] >= 300) {
+				throw new RuntimeException('aria2 JSON-RPC request failed with HTTP status ' . $response['status']);
+			}
+			throw new RuntimeException('aria2 JSON-RPC response returned an unexpected value');
+		}
 		if (isset($data['error']) && is_array($data['error'])) {
 			$code = (int)($data['error']['code'] ?? -1);
 			$message = (string)($data['error']['message'] ?? 'Unknown aria2 JSON-RPC error');
@@ -216,6 +251,9 @@ final class Aria2Client extends AbstractDownloaderClient {
 				throw new Aria2RpcException($code, $message);
 			}
 			throw new RuntimeException('aria2 JSON-RPC error [' . $code . ']: ' . $message, $code);
+		}
+		if ($response['status'] < 200 || $response['status'] >= 300) {
+			throw new RuntimeException('aria2 JSON-RPC request failed with HTTP status ' . $response['status']);
 		}
 		if (!array_key_exists('result', $data)) {
 			throw new RuntimeException('aria2 JSON-RPC response has neither result nor error');
