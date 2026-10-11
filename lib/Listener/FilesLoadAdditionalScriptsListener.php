@@ -30,7 +30,9 @@ class FilesLoadAdditionalScriptsListener implements IEventListener {
             return;
         }
 
+        Util::addScript('nddownloader', 'delete-confirmation');
         Util::addScript('nddownloader', 'files-menu');
+        Util::addStyle('nddownloader', 'delete-confirmation');
         Util::addStyle('nddownloader', 'files-menu');
     }
 }

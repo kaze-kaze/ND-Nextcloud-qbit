@@ -528,8 +528,28 @@
         resumeTask: (taskId) => performTaskAction(taskId, 'resume'),
         deleteTask: async (taskId) => {
             const taskKey = String(taskId);
-            if (pendingDeleteTaskIds.has(taskKey) || allTasks.find((task) => String(task.id) === taskKey)?.deletePending) return;
-            if (!window.confirm('Remove this download task? Downloaded files will be kept.')) return;
+            const task = allTasks.find((item) => String(item.id) === taskKey);
+            if (pendingDeleteTaskIds.has(taskKey) || task?.deletePending) return;
+            const removalDialog = window.NDDownloaderRemovalDialog;
+            if (!removalDialog || typeof removalDialog.confirm !== 'function') {
+                showNotification('Removal confirmation is unavailable. Reload the page before removing this task.', 'error');
+                return;
+            }
+            let confirmation;
+            try {
+                confirmation = await removalDialog.confirm(task);
+            } catch (error) {
+                showNotification('Removal confirmation failed. No request was sent.', 'error');
+                return;
+            }
+            if (confirmation === null) return;
+            if (!confirmation || typeof confirmation.deleteFiles !== 'boolean') {
+                showNotification('Removal confirmation failed. No request was sent.', 'error');
+                return;
+            }
+            const currentTask = allTasks.find((item) => String(item.id) === taskKey);
+            if (!currentTask || pendingDeleteTaskIds.has(taskKey) || currentTask.deletePending) return;
+            const deleteFiles = confirmation.deleteFiles;
             pendingDeleteTaskIds.add(taskKey);
             deleteRequestsInFlight.add(taskKey);
             renderTasks();
@@ -537,7 +557,7 @@
                 const data = await fetchJson(getApiUrl('/api/tasks/' + encodeURIComponent(taskKey) + '/delete'), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ deleteFiles: false })
+                    body: JSON.stringify({ deleteFiles: deleteFiles })
                 });
                 if (!data.success) throw new Error(data.error || 'Could not remove task');
                 deleteRequestsInFlight.delete(taskKey);
@@ -545,7 +565,9 @@
                     pendingDeleteTaskIds.delete(taskKey);
                     allTasks = allTasks.filter((task) => String(task.id) !== taskKey);
                     importStates.delete(taskKey);
-                    showNotification('Download task removed. Downloaded files were kept.', 'success');
+                    showNotification(deleteFiles
+                        ? 'Download task and staged source files removed. Files already imported into Nextcloud were kept.'
+                        : 'Download task removed. Staged source files and imported Nextcloud files were kept.', 'success');
                 } else if (data.pending === true) {
                     const currentTask = allTasks.find((task) => String(task.id) === taskKey);
                     if (currentTask) currentTask.deletePending = true;

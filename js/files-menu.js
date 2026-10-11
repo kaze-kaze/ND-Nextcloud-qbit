@@ -605,6 +605,8 @@
         }
         const removalPending = !!task.deletePending || pendingDeleteTaskIds.has(metric.id);
         card.dataset.deletePending = removalPending ? 'true' : 'false';
+        card.dataset.taskStatus = task.status || '';
+        card.dataset.downloader = task.downloader || '';
         const backend = findDownloader(task.downloader);
         const name = card.querySelector('.nd-downloader-task-name');
         name.textContent = task.name || ('Task ' + task.id);
@@ -647,7 +649,7 @@
         renderedTaskIds.add(metric.id);
     }
 
-    function taskActionHandler(event) {
+    async function taskActionHandler(event) {
         const button = event.target.closest('.nd-downloader-mini-btn[data-action]');
         if (!button) return;
         const action = button.dataset.action;
@@ -655,7 +657,32 @@
         if (!action || !taskId) return;
         const task = Array.from(document.querySelectorAll('.nd-downloader-task-card')).find((card) => card.dataset.taskId === taskId);
         if (['pause', 'resume', 'delete'].includes(action) && (pendingDeleteTaskIds.has(taskId) || task?.dataset.deletePending === 'true')) return;
-        if (action === 'delete' && !window.confirm('Remove this download task? Downloaded files will be kept.')) return;
+        let deleteFiles = false;
+        if (action === 'delete') {
+            const removalDialog = window.NDDownloaderRemovalDialog;
+            if (!removalDialog || typeof removalDialog.confirm !== 'function') {
+                showToast('Removal confirmation is unavailable. Reload the page before removing this task.', 'error');
+                return;
+            }
+            let confirmation;
+            try {
+                confirmation = await removalDialog.confirm({
+                    status: task?.dataset.taskStatus,
+                    downloader: task?.dataset.downloader
+                });
+            } catch (error) {
+                showToast('Removal confirmation failed. No request was sent.', 'error');
+                return;
+            }
+            if (confirmation === null) return;
+            if (!confirmation || typeof confirmation.deleteFiles !== 'boolean') {
+                showToast('Removal confirmation failed. No request was sent.', 'error');
+                return;
+            }
+            const currentTask = Array.from(document.querySelectorAll('.nd-downloader-task-card')).find((card) => card.dataset.taskId === taskId);
+            if (!currentTask || pendingDeleteTaskIds.has(taskId) || currentTask.dataset.deletePending === 'true') return;
+            deleteFiles = confirmation.deleteFiles;
+        }
         if (action === 'delete') {
             pendingDeleteTaskIds.add(taskId);
             deleteRequestsInFlight.add(taskId);
@@ -665,7 +692,7 @@
             }
         }
         button.disabled = true;
-        const body = action === 'delete' ? { deleteFiles: false } : {};
+        const body = action === 'delete' ? { deleteFiles: deleteFiles } : {};
         requestJson(getApiUrl('/api/tasks/' + encodeURIComponent(taskId) + '/' + action), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -680,7 +707,9 @@
                     const card = document.getElementById('nd-downloader-task-' + taskId);
                     if (card) card.remove();
                     renderedTaskIds.delete(taskId);
-                    showToast('Download task removed. Downloaded files were kept.', 'success');
+                    showToast(deleteFiles
+                        ? 'Download task and staged source files removed. Files already imported into Nextcloud were kept.'
+                        : 'Download task removed. Staged source files and imported Nextcloud files were kept.', 'success');
                 } else if (data.pending === true) {
                     showToast('Removal requested. Waiting for the downloader to confirm.', 'info');
                 } else {

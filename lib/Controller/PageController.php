@@ -20,7 +20,9 @@ class PageController extends Controller {
     #[NoCSRFRequired]
     public function index(): TemplateResponse {
         $response = new TemplateResponse('nddownloader', 'main', [], 'user');
+        Util::addScript('nddownloader', 'delete-confirmation');
         Util::addScript('nddownloader', 'app');
+        Util::addStyle('nddownloader', 'delete-confirmation');
         Util::addStyle('nddownloader', 'style');
 
         return $response;

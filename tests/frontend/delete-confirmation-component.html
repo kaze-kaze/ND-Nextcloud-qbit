@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="icon" href="data:,">
+    <title>ND Downloader removal dialog component test</title>
+    <link rel="stylesheet" href="../../css/delete-confirmation.css">
+    <style>
+        body { margin: 0; padding: 24px; font: 16px/1.5 system-ui, sans-serif; }
+        .files-modal-preview { width: min(80vw, 560px); color: white; background: #303943; border: 0; border-radius: 12px; padding: 24px; }
+        .files-modal-preview::backdrop { background: rgba(20, 30, 40, .82); }
+        .component-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+        #component-result { margin-top: 16px; white-space: pre-wrap; }
+    </style>
+    <script src="../../js/delete-confirmation.js"></script>
+</head>
+<body>
+    <main>
+        <h1>Removal dialog component test</h1>
+        <p>These controls call the shared dialog component directly. No downloader API or entrypoint handler is simulated.</p>
+        <div class="component-controls">
+            <button id="confirm-default" type="button">Confirm with source files kept</button>
+            <button id="confirm-delete" type="button">Confirm source cleanup</button>
+            <button id="cancel-dialog" type="button">Open and cancel</button>
+            <button id="escape-dialog" type="button">Open dialog over Files preview</button>
+            <button id="confirm-legacy" type="button">Confirm legacy history removal</button>
+        </div>
+        <output id="component-result" aria-live="polite">No result yet.</output>
+    </main>
+    <dialog id="files-modal-preview" class="files-modal-preview" aria-label="Files preview modal">
+        <h2>Files preview modal</h2>
+        <p>This native background modal must remain open when Escape dismisses the topmost removal dialog.</p>
+        <button id="close-files-preview" type="button">Close Files preview</button>
+    </dialog>
+    <script>
+        const result = document.getElementById('component-result');
+        const filesPreview = document.getElementById('files-modal-preview');
+        document.getElementById('close-files-preview').addEventListener('click', () => filesPreview.close());
+
+        async function showConfirmation(task) {
+            const choice = await window.NDDownloaderRemovalDialog.confirm(task);
+            result.textContent = choice === null ? 'cancelled: no choice returned' : 'confirmed: deleteFiles=' + choice.deleteFiles;
+            return choice;
+        }
+
+        document.getElementById('confirm-default').addEventListener('click', () => showConfirmation({ status: 'downloading', downloader: 'aria2' }));
+        document.getElementById('confirm-delete').addEventListener('click', () => showConfirmation({ status: 'downloading', downloader: 'qbittorrent' }));
+        document.getElementById('cancel-dialog').addEventListener('click', () => showConfirmation({ status: 'downloading', downloader: 'aria2' }));
+        document.getElementById('escape-dialog').addEventListener('click', () => {
+            filesPreview.showModal();
+            showConfirmation({ status: 'downloading', downloader: 'aria2' });
+        });
+        document.getElementById('confirm-legacy').addEventListener('click', () => showConfirmation({ status: 'legacy', downloader: 'legacy' }));
+    </script>
+</body>
+</html>
