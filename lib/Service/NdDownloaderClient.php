@@ -70,12 +70,8 @@ class NdDownloaderClient {
             return;
         }
 
-        try {
-            $encrypted = $this->crypto->encrypt($trimmed);
-            $this->config->setAppValue('nddownloader', self::CONFIG_TOKEN, $encrypted);
-        } catch (\Throwable $e) {
-            $this->config->setAppValue('nddownloader', self::CONFIG_TOKEN, $trimmed);
-        }
+        $encrypted = $this->crypto->encrypt($trimmed);
+        $this->config->setAppValue('nddownloader', self::CONFIG_TOKEN, $encrypted);
     }
 
     public function getDefaultSaveDir(): string {

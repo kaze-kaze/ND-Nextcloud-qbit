@@ -9,6 +9,7 @@ use OCA\NdDownloader\Service\UrlValidator;
 use OCP\AppFramework\Http\TemplateResponse;
 use OCP\IConfig;
 use OCP\Settings\ISettings;
+use OCP\Util;
 
 class AdminSettings implements ISettings {
     private NdDownloaderClient $ndClient;
@@ -28,7 +29,7 @@ class AdminSettings implements ISettings {
             'domainDenylist' => (string)$this->config->getAppValue('nddownloader', UrlValidator::CONFIG_DOMAIN_DENYLIST, ''),
             'allowPrivateNetwork' => $this->config->getAppValue('nddownloader', UrlValidator::CONFIG_ALLOW_PRIVATE, 'no') === 'yes',
         ], '');
-        $response->addScript('nddownloader', 'admin-settings');
+        Util::addScript('nddownloader', 'admin-settings');
 
         return $response;
     }
