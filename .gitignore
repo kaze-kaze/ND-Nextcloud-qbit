@@ -2,6 +2,10 @@
 /vendor/
 /node_modules/
 
+# Local deployment credentials
+.env
+.env.local
+
 # Cache and logs
 *.log
 .cache/
@@ -11,6 +15,8 @@ Thumbs.db
 # Build artifacts
 /build/
 /dist/
+/.playwright-cli/
+/output/playwright/
 
 # Scratch & test scripts
 scratch/

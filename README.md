@@ -1,190 +1,145 @@
 # ND Downloader for Nextcloud
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
-[![Nextcloud Compatible](https://img.shields.io/badge/Nextcloud-33%20--%2035-0082c9.svg)](https://apps.nextcloud.com)
-[![PHP](https://img.shields.io/badge/PHP-8.1%20--%208.4-777bb4.svg)](https://php.net)
+A fork of ND Downloader with **native aria2 and qBittorrent backends**. Configure both downloaders, choose one when adding a task, and use a shared task list and background import workflow.
 
-**ND Downloader** is a Nextcloud application that offloads remote file downloads (HTTP/HTTPS, FTP, Magnet links, and BitTorrent files) to a dedicated, high-performance background download server. Once downloads finish, ND Downloader automatically streams and syncs them into the user's personal Nextcloud storage.
-
-*Compatibility note: works with ND/aria2.*
-
----
-
-## Screenshots
-
-| Dashboard & Active Tasks | Admin Settings |
-|:---:|:---:|
-| ![ND Downloader Dashboard](docs/screenshots/dashboard.png) | ![Admin Settings](docs/screenshots/admin-settings.png) |
-
----
+This is a breaking 2.0 upgrade from the original ND/Motrix `/mdxp` integration. It keeps the `nddownloader` app ID; see the migration notes before upgrading.
 
 ## Features
 
-- **Multi-Protocol Download Management:** Download HTTP/HTTPS direct links, FTP files, BitTorrent `.torrent` files, and Magnet URIs.
-- **Nextcloud Files Integration:** Start downloads directly from the Nextcloud Files `+ New` menu or drag-and-drop links directly into your Files view.
-- **Universal Nextcloud Storage Support:** Fully decoupled from host disk paths via Nextcloud's Virtual Filesystem (`OCP\Files\`). Seamlessly compatible with **Local Storage**, **Amazon S3 / MinIO Object Storage**, and **External Storages**.
-- **Per-User Isolation:** Each user has their own private download queue and cannot view or manipulate other users' downloads.
-- **Security & SSRF Hardening:**
-  - Token encryption at rest using Nextcloud's core `\OCP\Security\ICrypto`.
-  - Built-in SSRF protection blocking loopback (`127.0.0.0/8`, `::1`), zero/unspecified, link-local, and cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`).
-  - Administrator-configurable Domain Allowlist and Denylist policies.
-  - Per-user rate limiting on download submissions and RPC actions.
-
----
-
-## Architecture & Backend Protocol
-
-ND Downloader communicates with an external **ND / Motrix download server** container via its **`/mdxp` JSON-RPC 2.0** protocol:
-
-```
-[ Nextcloud Client ]
-        │  (HTTPS)
-        ▼
-[ Nextcloud Server ] ─── JSON-RPC (/mdxp) ───► [ ND Server Container ]
-  (ND Downloader App)                                 │
-        ▲                                            │ Downloads file
-        │ Streams completed file via VFS             ▼
-  [ Nextcloud User Storage ] ◄────────────── [ Shared /downloads Volume ]
- (Local Disk / S3 / MinIO)
-```
-
-> **Note on Protocol:** The backend daemon exposes `/mdxp` JSON-RPC 2.0 methods (`engine/status`, `stats/get`, `task/list`, `task/get`, `download/add`, `task/pause`, `task/resume`, `task/remove`). Standard vanilla `aria2c` daemons without the `/mdxp` interface are not directly compatible.
-
----
+- Separate administrator settings and saved-connection tests for aria2 and qBittorrent.
+- Per-download selection in the Downloads page and the Nextcloud Files **Download with ND** dialog, including `.torrent` upload.
+- Unified progress, pause/resume, removal, import retry, and per-user task limits across both backends.
+- Server-side task ownership and statistics: users see and control only their own app-created tasks.
+- Background import through the Nextcloud filesystem API, with persistent manifests, collision handling, and retries after interruption.
+- Source files retained after import, allowing torrents to continue seeding. Removing a task never deletes the imported Nextcloud copy.
+- Encrypted downloader credentials, domain policies, and bounded torrent metadata retrieval.
 
 ## Requirements
 
-- **Nextcloud:** 33.0.0 – 35.x.x (currently supported Nextcloud releases)
-- **PHP:** 8.1 – 8.4 (with `curl` and `openssl` extensions enabled)
-- **ND Server:** A Docker container or server running the ND / Motrix download core.
+| Component | Supported by this app |
+| --- | --- |
+| Nextcloud | 33–35 |
+| PHP | 8.3–8.5 with cURL and JSON support |
+| aria2 | Native JSON-RPC endpoint with `rpc-secret`; tested with 1.37.0 |
+| qBittorrent | 5.2 or later; tested with 5.2.4 |
+| File access | Download staging directories mounted into the Nextcloud PHP/cron container |
+| Background processing | Nextcloud system cron configured and running |
 
----
+The integration suite exercises Nextcloud 34 and local Nextcloud storage. Object storage and external-storage deployments use the same filesystem API but have not been end-to-end validated by this suite. Check quota, permissions, and rename behavior on the storage you deploy.
 
-## Quickstart: Docker Compose
+## Supported download inputs
 
-The easiest way to run Nextcloud with ND Downloader is using standard Docker Compose with a shared volume for download staging:
+| Input | aria2 | qBittorrent |
+| --- | --- | --- |
+| HTTP/HTTPS/FTP direct file | Yes | No |
+| Magnet URI | Yes, BitTorrent v1 or hybrid | Yes |
+| Uploaded `.torrent` | Yes, BitTorrent v1 or hybrid | Yes, including v2 |
+| HTTP/HTTPS URL returning a `.torrent` | Yes | Yes, fetched and validated by Nextcloud |
 
-```yaml
-services:
-  nextcloud:
-    image: nextcloud:30-apache
-    container_name: nextcloud
-    restart: unless-stopped
-    ports:
-      - "8080:80"
-    environment:
-      - MYSQL_DATABASE=nextcloud
-      - MYSQL_USER=nextcloud
-      - MYSQL_PASSWORD=nextcloud_secret
-      - MYSQL_HOST=db
-    volumes:
-      - nextcloud_data:/var/www/html
-      - nd_downloads:/downloads:rw
-    depends_on:
-      - db
-      - nd-server
-    networks:
-      - nextcloud_net
+Torrent metadata uploads and remote torrent responses are limited to 5 MiB. qBittorrent is not a general-purpose direct-file downloader. Unsupported inputs produce an error; the app never silently resubmits a task to the other downloader. The dialog preselects an available downloader for the input type until you make an explicit selection.
 
-  db:
-    image: mariadb:10.11
-    container_name: nextcloud_db
-    restart: unless-stopped
-    environment:
-      - MYSQL_ROOT_PASSWORD=root_secret
-      - MYSQL_DATABASE=nextcloud
-      - MYSQL_USER=nextcloud
-      - MYSQL_PASSWORD=nextcloud_secret
-    volumes:
-      - db_data:/var/lib/mysql
-    networks:
-      - nextcloud_net
+## Install and configure
 
-  nd-server:
-    image: motrix/motrix-server:latest
-    container_name: nd-server
-    restart: unless-stopped
-    ports:
-      - "16801:16801"
-    environment:
-      - MOTRIX_PORT=16801
-      - MOTRIX_SECRET=YOUR_SECURE_RPC_TOKEN_HERE
-    volumes:
-      - nd_downloads:/downloads:rw
-    networks:
-      - nextcloud_net
+1. Build an archive with `bash scripts/build-release.sh`, or obtain a release archive from this fork.
+2. Install the `nddownloader` directory under your Nextcloud custom app directory and enable the app. Back up the application database and configuration before upgrading an existing installation.
+3. Open **Administration settings → Additional settings → ND Downloader**.
+4. Enable and configure either or both downloaders, save all settings, then use each **Test saved connection** button.
+5. Configure system cron and verify a small download is imported with the browser closed.
 
-volumes:
-  nextcloud_data:
-  db_data:
-  nd_downloads:
+### Downloader settings
 
-networks:
-  nextcloud_net:
-    driver: bridge
+| Setting | aria2 example | qBittorrent example |
+| --- | --- | --- |
+| Endpoint | `http://aria2:6800/jsonrpc` | `http://qbittorrent:8080` |
+| Authentication | RPC secret | API key, or WebUI username/password |
+| Downloader directory | `/downloads` | `/downloads` |
+| Nextcloud local directory | `/downloads/aria2` | `/downloads/qbittorrent` |
+
+The endpoint is reached by the Nextcloud server, not the browser. aria2 uses its native JSON-RPC methods; no ND/Motrix proxy is required. qBittorrent API keys take precedence when supplied. Username/password authentication is an alternative, not an automatic fallback after an invalid API key.
+
+Credentials are encrypted using Nextcloud `ICrypto` and are never returned to the settings page. Leave a secret/password field blank to retain its saved value; use the explicit clear checkbox to remove it. If encryption fails, saving fails instead of storing plaintext. Ordinary users receive downloader names and capabilities, not connection details or credentials.
+
+For container-to-container endpoints, Nextcloud may also need `'allow_local_remote_servers' => true` in `config.php`. This is distinct from the app's **Allow private network downloads** policy, which governs user-submitted source URLs.
+
+### Shared directories and permissions
+
+A successful API connection does not transfer downloaded files to Nextcloud. Nextcloud must be able to read the same staging files through a shared volume or host mount.
+
+For example, mount `/srv/downloads/aria2` as `/downloads` in aria2 and as `/downloads/aria2` in Nextcloud. Mount `/srv/downloads/qbittorrent` as `/downloads` in qBittorrent and as `/downloads/qbittorrent` in Nextcloud. Set the two directory fields accordingly. Both paths must be absolute and refer to the same files from their respective containers.
+
+Each task uses its own directory below `<downloader directory>/nddownloader/<user namespace>/<task ID>`. The app rejects unexpected paths, symlinks, special files, and tasks moved outside their assigned directory. Do not point staging at a Nextcloud user's internal data directory.
+
+Use a shared filesystem group and a group-readable/writable umask such as `002`. The Nextcloud PHP and cron processes need read/traverse access for importing, and write access when explicitly deleting source data. Files are copied through the Nextcloud filesystem API; the source and imported copy normally consume storage twice. Large imports also require enough quota and temporary destination space.
+
+The root `docker-compose.yml` provides a deployment example with separate staging volumes. Set `NEXTCLOUD_DB_PASSWORD`, `MARIADB_ROOT_PASSWORD`, and `ARIA2_RPC_SECRET` before starting it. Its downloaders use `/downloads/aria2` and `/downloads/qbittorrent`, so use those same paths in both directory fields. The default shared group is GID `33`, matching `www-data` in the Debian-based Nextcloud Apache image. If overriding `DOWNLOAD_GID`, use a group that the actual PHP and cron workers belong to; Docker `group_add` alone may not survive a server process dropping privileges. Existing staging files must already have suitable ownership and permissions; initialization changes only the two staging roots. Review mounts and port bindings before deployment.
+
+### Nextcloud AIO
+
+Use AIO's documented `NEXTCLOUD_MOUNT` configuration on the mastercontainer to expose the chosen host staging directory to the Nextcloud container. Point the app's local-directory settings to the paths actually visible inside Nextcloud. A network route to qBittorrent alone is insufficient. Keep the Nextcloud cron process on the same mount and permission setup.
+
+## Task and import behavior
+
+- New tasks stay pinned to the selected downloader and its configured endpoint/download directory. Changing the default affects new tasks only; running tasks cannot be moved between downloaders.
+- Changing a downloader's endpoint or download directory makes its old tasks unavailable until the original configuration is restored. Credential rotation and corrections to the local mount path do not change task identity.
+- An empty destination means the user's Nextcloud root. The Downloads page initially suggests `Downloads`; the Files dialog uses the selected folder.
+- Download status and import status are separate. A torrent can be imported while it is seeding, or after seeding is stopped. Checking/moving files must finish before import.
+- A timed job schedules per-task import jobs. The poll interval is 60 seconds, but actual latency depends on Nextcloud's cron schedule and job queue; this is not a guarantee of an import within 60 seconds.
+- Transient failures retain the task and use bounded retry delays. **Import / Retry import** explicitly queues another attempt. Closing the browser does not stop server-side jobs.
+- Existing destination files are not overwritten. Names are chosen once and recorded; content and file identity are checked when resuming an interrupted import.
+- Submitting a torrent already owned by the same user reuses that task. Torrents owned by another user or created outside this app are not automatically adopted.
+- **Remove task** retains staging data by default. Explicit source deletion waits until the downloader confirms task removal and is limited to the recorded files inside the task directory. A pending removal is shown as pending until confirmed. Neither mode deletes the imported Nextcloud copy.
+
+Keep downloader sessions persistent. For aria2, configure session loading/saving and retain completed results long enough for the app to import them; automatic history purging can remove information the importer still needs.
+
+## URL policies and network boundaries
+
+Administrators can set domain allow/deny lists, private-network access, and a per-user active-task limit shared across both downloaders. Settings are saved together so policy changes are applied consistently.
+
+URL checks apply to submitted direct URLs and remote torrent metadata URLs. Loopback, link-local, and metadata targets remain blocked; private subnets require an explicit setting. HTTP redirects are disabled for direct aria2 downloads and qBittorrent metadata retrieval: submit the final URL instead.
+
+These checks are not a network sandbox. Torrent trackers, peers, and webseeds, and DNS changes between validation and use, are outside the guarantee of the URL validator. Apply network-level egress controls to downloaders when that boundary is required. Downloader credentials are sent only to the configured backend endpoint, never to a torrent metadata URL.
+
+## Upgrade from ND Downloader 1.x
+
+1. Back up the Nextcloud database, app configuration, and staging data.
+2. Finish or record tasks still managed by the old ND/Motrix server before upgrading.
+3. Install version 2.0 and let Nextcloud run the database migration.
+4. Enter native aria2 and/or qBittorrent settings. The old `/mdxp` URL and token are not automatically converted.
+5. Old rows remain marked **Legacy**. They can be removed from app history without deleting files, but cannot be controlled or automatically imported through a new backend. Re-add required downloads deliberately.
+
+This fork retains upstream author credits and the `nddownloader` ID. It cannot be installed alongside another app with that same ID. Local build artifacts are unsigned; neither the retained ID nor upstream screenshots imply an independently registered or signed App Store release. See `docs/RELEASING.md` for release boundaries.
+
+## Development and verification
+
+Run the behavior tests with assertions enabled:
+
+```sh
+php -d zend.assertions=1 -d assert.exception=1 tests/run_tests.php
+node --check js/app.js
+node --check js/files-menu.js
+node --check js/admin-settings.js
 ```
 
-1. Start the stack: `docker compose up -d`
-2. Complete Nextcloud setup at `http://localhost:8080`.
-3. In Nextcloud's `config/config.php`, ensure private Docker network resolution is allowed:
-   ```php
-   'allow_local_remote_servers' => true,
-   ```
-4. In Nextcloud, navigate to **Administration Settings** &rarr; **ND Downloader**:
-   - **Download Server URL:** `http://nd-server:16801`
-   - **Default Download Directory:** `/downloads`
-   - **Bearer Token:** `YOUR_SECURE_RPC_TOKEN_HERE`
-5. Click **Test Connection** to verify connectivity.
+The tests cover downloader protocol handling, settings, ownership, duplicate torrents, retry/removal state, and filesystem import boundaries. Some URL policy tests resolve public hostnames and need DNS access.
 
----
+`docker-compose.test.yml` and `tests/integration/run.sh` provide an isolated Nextcloud/MariaDB/aria2/qBittorrent environment with loopback-only access. The integration smoke creates local test downloads, checks import through Nextcloud storage, and retains sources for seeding. Use the script's help output for setup, existing-project checks, and scoped cleanup. Test credentials are local-development fixtures, not deployment secrets.
 
-## Pterodactyl Setup (Optional)
+Build the installable archive:
 
-If you are hosting your Nextcloud instance or download daemon inside Pterodactyl panel containers:
+```sh
+bash scripts/build-release.sh
+```
 
-1. **Port Allocation:** Allocate a primary port for the download server (e.g., `16801`).
-2. **Mounts:** Configure a Pterodactyl Mount to share the download scratch folder between the ND container and Nextcloud's container directory (e.g., `/downloads`).
-3. **Internal Networking:** If both containers share a Docker bridge or private host IP, point the **Download Server URL** to `http://<internal-ip>:<port>`.
-4. **Watchdog Trigger (Optional):** If your container environment uses an external watchdog script, configure `start_trigger_path` in app config to trigger a reload when the engine start button is pressed.
-
----
-
-## Administration & Security Settings
-
-Navigate to **Administration Settings &rarr; ND Downloader**:
-
-- **Download Server URL (`nddownloader_endpoint`):** Base URL of the `/mdxp` RPC server (e.g. `http://nd-server:16801`).
-- **Default Download Directory (`nddownloader_save_dir`):** Staging directory inside the download container where in-progress downloads are written before being streamed to Nextcloud (default: `/downloads`).
-- **Bearer Token (`nddownloader_token`):** Authentication secret. Encrypted using `\OCP\Security\ICrypto` authenticated AES encryption at rest.
-- **Domain Allowlist (`domain_allowlist`):** Optional comma-separated list of permitted download domains (e.g., `*.archive.org, debian.org`). If specified, downloads from other domains are rejected.
-- **Domain Denylist (`domain_denylist`):** Optional comma-separated list of prohibited domains.
-- **Allow Private Network Subnets:** When disabled (recommended for production), blocks any download request targeting RFC1918 private IP ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Cloud metadata (`169.254.169.254`) and loopback (`127.0.0.1`, `::1`) are **always blocked unconditionally**.
-
----
+The archive is written under `build/`. This command does not publish a release or upload anything to the App Store.
 
 ## Troubleshooting
 
-### Connection failed / Server unreachable
-- Verify that the ND server container is running and listening on port `16801`.
-- If Nextcloud runs in Docker and connects to another container or local host, verify that Nextcloud's `config/config.php` has:
-  ```php
-  'allow_local_remote_servers' => true,
-  ```
-- Test connectivity from within the Nextcloud container:
-  ```bash
-  docker exec -it nextcloud curl -i http://nd-server:16801/mdxp
-  ```
+- **Connection test fails:** verify the saved endpoint, credentials, qBittorrent version, and network access from Nextcloud. A reverse proxy must forward WebAPI requests and authentication correctly.
+- **Download complete, import fails:** inspect the task's import error; check the local mount mapping, shared permissions, user quota, and source-file presence. Retry after correcting the cause.
+- **No import with the browser closed:** check Nextcloud's background-job mode and cron health. The page is not the import worker.
+- **Backend changed / unavailable:** restore the endpoint and download-directory settings used when the task was created. The app deliberately avoids sending old task IDs to a different backend instance.
+- **Seeding files remain after removal:** this is the default. Request source deletion explicitly if those files are no longer needed. Imported Nextcloud files must be managed through Nextcloud Files.
 
-### Authentication Failed (HTTP 401)
-- Verify the secret configured in `MOTRIX_SECRET` or container environment matches the Bearer Token entered in Nextcloud Administration settings.
+## License and attribution
 
-### Completed files not appearing in Nextcloud
-- Verify that both containers share the exact same staging directory volume (e.g. `/downloads`).
-- Ensure the Nextcloud web server user (`www-data`) has read and write permissions to the shared download directory.
-
----
-
-## License & Third-Party Attribution
-
-- **ND Downloader for Nextcloud** is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
-- Portions of the protocol structure and interface design are derived from [Motrix](https://github.com/agalwood/Motrix), licensed under the [MIT License](THIRD_PARTY_NOTICES.md).
+ND Downloader is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). The original project and author are credited in `appinfo/info.xml`; this fork adds the dual-backend implementation. Portions of the original interface and protocol design were derived from [Motrix](https://github.com/agalwood/Motrix), under the MIT License; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

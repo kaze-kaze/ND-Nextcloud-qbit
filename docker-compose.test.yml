@@ -1,0 +1,129 @@
+services:
+  nextcloud:
+    image: ${NEXTCLOUD_IMAGE:-nextcloud:34-apache}
+    restart: unless-stopped
+    ports:
+      - target: 80
+        published: "0"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    group_add:
+      - "${DOWNLOAD_GID:-33}"
+    environment:
+      MYSQL_DATABASE: nextcloud
+      MYSQL_USER: nextcloud
+      MYSQL_PASSWORD: ${NC_DB_PASSWORD:-nd-integration-db-password}
+      MYSQL_HOST: db
+      NEXTCLOUD_ADMIN_USER: ${NC_ADMIN_USER:-integration-admin}
+      NEXTCLOUD_ADMIN_PASSWORD: ${NC_ADMIN_PASSWORD:-nd-integration-admin-password}
+    volumes:
+      - nextcloud_data:/var/www/html
+      - download_staging:/downloads:rw
+      - ./appinfo:/var/www/html/custom_apps/nddownloader/appinfo:ro
+      - ./lib:/var/www/html/custom_apps/nddownloader/lib:ro
+      - ./templates:/var/www/html/custom_apps/nddownloader/templates:ro
+      - ./js:/var/www/html/custom_apps/nddownloader/js:ro
+      - ./css:/var/www/html/custom_apps/nddownloader/css:ro
+      - ./img:/var/www/html/custom_apps/nddownloader/img:ro
+      - ./l10n:/var/www/html/custom_apps/nddownloader/l10n:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      storage-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit((bool) @file_get_contents('http://127.0.0.1/status.php') ? 0 : 1);"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 90s
+    networks:
+      - integration
+
+  db:
+    image: mariadb:10.11
+    restart: unless-stopped
+    command: --transaction-isolation=READ-COMMITTED --log-bin=binlog --binlog-format=ROW
+    environment:
+      MARIADB_DATABASE: nextcloud
+      MARIADB_USER: nextcloud
+      MARIADB_PASSWORD: ${NC_DB_PASSWORD:-nd-integration-db-password}
+      MARIADB_ROOT_PASSWORD: ${NC_DB_ROOT_PASSWORD:-nd-integration-root-password}
+    volumes:
+      - db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mariadb-admin ping -h localhost -u root -p\"$$MARIADB_ROOT_PASSWORD\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - integration
+
+  storage-init:
+    image: alpine:3.22
+    user: "0:0"
+    command: ["sh", "-c", "mkdir -p /downloads/aria2 /downloads/qbittorrent && chown 1000:${DOWNLOAD_GID:-33} /downloads/aria2 /downloads/qbittorrent && chmod 2775 /downloads/aria2 /downloads/qbittorrent"]
+    volumes:
+      - download_staging:/downloads
+    restart: "no"
+    networks:
+      - integration
+
+  qbittorrent:
+    image: qbittorrentofficial/qbittorrent-nox:${QBT_VERSION:-5.2.4-1}
+    restart: unless-stopped
+    stop_grace_period: 30m
+    environment:
+      QBT_LEGAL_NOTICE: confirm
+      QBT_VERSION: ${QBT_VERSION:-5.2.4-1}
+      QBT_TORRENTING_PORT: 6881
+      QBT_WEBUI_PORT: 8080
+      PUID: 1000
+      PGID: ${DOWNLOAD_GID:-33}
+      UMASK: "002"
+    volumes:
+      - qbittorrent_config:/config
+      - download_staging:/downloads:rw
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    networks:
+      - integration
+
+  aria2:
+    build:
+      context: .
+      dockerfile: tests/integration/aria2.Dockerfile
+    restart: unless-stopped
+    user: "1000:${DOWNLOAD_GID:-33}"
+    environment:
+      ARIA2_RPC_SECRET: ${ARIA2_RPC_SECRET:-nd-integration-aria2-secret}
+    command:
+      - --enable-rpc=true
+      - --rpc-listen-all=true
+      - --rpc-listen-port=6800
+      - --rpc-secret=${ARIA2_RPC_SECRET:-nd-integration-aria2-secret}
+      - --dir=/downloads/aria2
+      - --continue=true
+      - --input-file=/config/session.dat
+      - --save-session=/config/session.dat
+      - --save-session-interval=60
+    volumes:
+      - aria2_config:/config
+      - download_staging:/downloads:rw
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    networks:
+      - integration
+
+volumes:
+  nextcloud_data:
+  db_data:
+  qbittorrent_config:
+  aria2_config:
+  download_staging:
+
+networks:
+  integration:
+    driver: bridge

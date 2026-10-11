@@ -1,59 +1,112 @@
 services:
   nextcloud:
-    image: nextcloud:35-apache
-    container_name: nextcloud
+    image: ${NEXTCLOUD_IMAGE:-nextcloud:34-apache}
     restart: unless-stopped
     ports:
-      - "8080:80"
+      - "${NEXTCLOUD_BIND:-127.0.0.1:8080}:80"
+    group_add:
+      - "${DOWNLOAD_GID:-33}"
     environment:
-      - MYSQL_DATABASE=nextcloud
-      - MYSQL_USER=nextcloud
-      - MYSQL_PASSWORD=nextcloud_secret
-      - MYSQL_HOST=db
-      # Optional: enable local server communication if ND Downloader runs on private network
-      # Add to config.php: 'allow_local_remote_servers' => true
+      MYSQL_DATABASE: nextcloud
+      MYSQL_USER: nextcloud
+      MYSQL_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Set NEXTCLOUD_DB_PASSWORD in the environment}
+      MYSQL_HOST: db
     volumes:
       - nextcloud_data:/var/www/html
-      - nd_downloads:/downloads:rw
+      - aria2_downloads:/downloads/aria2:rw
+      - qbittorrent_downloads:/downloads/qbittorrent:rw
     depends_on:
-      - db
-      - nd-server
+      db:
+        condition: service_healthy
+      storage-init:
+        condition: service_completed_successfully
     networks:
       - nextcloud_net
 
   db:
     image: mariadb:10.11
-    container_name: nextcloud_db
     restart: unless-stopped
     command: --transaction-isolation=READ-COMMITTED --log-bin=binlog --binlog-format=ROW
     environment:
-      - MYSQL_ROOT_PASSWORD=root_secret
-      - MYSQL_PASSWORD=nextcloud_secret
-      - MYSQL_DATABASE=nextcloud
-      - MYSQL_USER=nextcloud
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?Set MARIADB_ROOT_PASSWORD in the environment}
+      MARIADB_DATABASE: nextcloud
+      MARIADB_USER: nextcloud
+      MARIADB_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:?Set NEXTCLOUD_DB_PASSWORD in the environment}
     volumes:
       - db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mariadb-admin ping -h localhost -u root -p\"$$MARIADB_ROOT_PASSWORD\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
     networks:
       - nextcloud_net
 
-  nd-server:
-    image: motrix/motrix-server:latest
-    container_name: nd-server
-    restart: unless-stopped
-    ports:
-      - "16801:16801"
-    environment:
-      - MOTRIX_PORT=16801
-      - MOTRIX_SECRET=YOUR_SECURE_RPC_TOKEN_HERE
+  storage-init:
+    image: alpine:3.22
+    user: "0:0"
+    command: ["sh", "-c", "chown 1000:${DOWNLOAD_GID:-33} /downloads/aria2 /downloads/qbittorrent && chmod 2775 /downloads/aria2 /downloads/qbittorrent"]
     volumes:
-      - nd_downloads:/downloads:rw
+      - aria2_downloads:/downloads/aria2
+      - qbittorrent_downloads:/downloads/qbittorrent
+    restart: "no"
+
+  aria2:
+    image: ${ARIA2_IMAGE:-nddownloader-aria2:local}
+    user: "1000:${DOWNLOAD_GID:-33}"
+    build:
+      context: .
+      dockerfile: tests/integration/aria2.Dockerfile
+    restart: unless-stopped
+    environment:
+      ARIA2_RPC_SECRET: ${ARIA2_RPC_SECRET:?Set ARIA2_RPC_SECRET in the environment}
+    command:
+      - --enable-rpc=true
+      - --rpc-listen-all=true
+      - --rpc-listen-port=6800
+      - --rpc-secret=${ARIA2_RPC_SECRET}
+      - --dir=/downloads/aria2
+      - --continue=true
+      - --input-file=/config/session.dat
+      - --save-session=/config/session.dat
+      - --save-session-interval=60
+    volumes:
+      - aria2_config:/config
+      - aria2_downloads:/downloads/aria2:rw
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    networks:
+      - nextcloud_net
+
+  qbittorrent:
+    image: qbittorrentofficial/qbittorrent-nox:${QBT_VERSION:-5.2.4-1}
+    restart: unless-stopped
+    stop_grace_period: 30m
+    environment:
+      QBT_LEGAL_NOTICE: confirm
+      QBT_VERSION: ${QBT_VERSION:-5.2.4-1}
+      QBT_TORRENTING_PORT: 6881
+      QBT_WEBUI_PORT: 8080
+      PUID: 1000
+      PGID: ${DOWNLOAD_GID:-33}
+      UMASK: "002"
+    volumes:
+      - qbittorrent_config:/config
+      - qbittorrent_downloads:/downloads/qbittorrent:rw
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
     networks:
       - nextcloud_net
 
 volumes:
   nextcloud_data:
   db_data:
-  nd_downloads:
+  aria2_config:
+  aria2_downloads:
+  qbittorrent_config:
+  qbittorrent_downloads:
 
 networks:
   nextcloud_net:

@@ -1,170 +1,28 @@
-# Nextcloud App Store Release & Code Signing Guide
+# Releasing this fork
 
-This guide describes the exact steps required to register **ND Downloader** (`nddownloader`) on the [Nextcloud App Store](https://apps.nextcloud.com), generate and submit your code signing certificate, configure release automation, and publish releases.
+This repository is a fork of ND Downloader by NotUrNio. It currently retains the upstream `nddownloader` app ID for in-place upgrades. Retaining an ID or author credit does not grant access to the upstream certificate, signing key, App Store account, or release permissions.
 
----
+## Local release candidate
 
-> [!CAUTION]
-> **CRITICAL SECURITY REQUIREMENT**
-> Your private key (`nddownloader.key`) proves ownership of your application.
-> - **NEVER** commit `nddownloader.key` to git or publish it publicly.
-> - Generate the key **only on your local machine**.
-> - If you ever leak or lose your private key, you must immediately revoke the certificate and re-register.
+1. Update `appinfo/info.xml` and `CHANGELOG.md` together.
+2. Run `make test` using PHP 8.3–8.5 and Node.js. The repository uses its own assertion-enabled behavior-test runner; it does not use PHPUnit.
+3. Run the real integration smoke against an isolated project, following `tests/integration/run.sh` help. Check the settings page, both creation entry points, pause/resume, removal, and a browser-independent import.
+4. Run `bash scripts/build-release.sh`. Both the Makefile and release workflow invoke this script and share its packaging manifest.
+5. Inspect `build/nddownloader-<version>.tar.gz` and its SHA-256 checksum. It must contain exactly one top-level `nddownloader/` folder with runtime code, assets, license, attribution, and release notes; no test credentials, temporary browser output, or development dependencies.
+6. Install the archive into a disposable Nextcloud instance before deploying it to an existing installation. Back up the target database, app configuration, and staging files before upgrading.
 
----
+Build output is **unsigned**. Building does not push commits, create tags, deploy the app, or publish a release. The build script replaces only its named output artifacts and removes only its own temporary staging directory. `make clean` removes only the current-version archive, generic archive, and checksum; other build files are preserved.
 
-## Prerequisites
+## GitHub release automation
 
-1. An account on [apps.nextcloud.com](https://apps.nextcloud.com).
-2. OpenSSL installed locally (`openssl version`).
-3. Your GitHub account profile showing a verified public email address (`niowork477@gmail.com`).
+The release workflow runs only when a `v<version>` tag is pushed. It verifies the tag matches `appinfo/info.xml`, checks PHP and JavaScript syntax, runs behavior tests with assertions enabled, invokes the local packaging script, and creates a **draft** GitHub release with archives and checksums.
 
----
+Tagging, pushing, and publishing remain deliberate maintainer actions. Review the draft and test results before making it public. The workflow does not read an upstream signing secret or upload anything to the Nextcloud App Store.
 
-## Step 1: Generate Private Key and CSR Locally
+## Nextcloud App Store boundary
 
-On your local machine (Linux/macOS terminal or Windows PowerShell with OpenSSL):
+For an independently published fork, first decide whether to obtain authorization for the existing app identity or introduce a distinct app ID and a reviewed configuration/database migration. Do not request certificates or publish releases while claiming to be the original author.
 
-```bash
-# 1. Create a secure local directory
-mkdir -p ~/.nextcloud/certificates/
-cd ~/.nextcloud/certificates/
+After identity and ownership are settled, follow the current official Nextcloud signing and App Store documentation using credentials issued for that identity. Keep private keys outside the repository. No key-generation or App Store submission step is automated here.
 
-# 2. Generate an RSA 4096-bit private key and Certificate Signing Request (CSR)
-openssl req -nodes -newkey rsa:4096 \
-  -keyout nddownloader.key \
-  -out nddownloader.csr \
-  -subj "/CN=nddownloader"
-```
-
-Files produced:
-- `nddownloader.key` — **Your private key.** Keep this strictly secret.
-- `nddownloader.csr` — **Your Certificate Signing Request.** This will be sent to Nextcloud.
-
----
-
-## Step 2: Submit CSR to Nextcloud
-
-1. Fork the official Nextcloud certificate requests repository:
-   [https://github.com/nextcloud/app-certificate-requests](https://github.com/nextcloud/app-certificate-requests)
-2. In your fork, create a new directory named `nddownloader/`.
-3. Place `nddownloader.csr` inside `nddownloader/`:
-   ```
-   nddownloader/
-     nddownloader.csr
-   ```
-4. Commit and open a Pull Request against the upstream repository:
-   - PR Title: `Add certificate request for nddownloader`
-   - Description: Briefly describe the app and note that you are the author (`NotUrNio`).
-5. Ensure your GitHub profile displays your email `niowork477@gmail.com`. The Nextcloud security team will review and approve the request.
-
----
-
-## Step 3: Save Your Signed Certificate
-
-Once the Nextcloud team approves your PR, they will commit a signed public certificate `nddownloader.crt` in your folder.
-
-1. Download or copy `nddownloader.crt`.
-2. Save it locally into your certificates folder:
-   ```bash
-   ~/.nextcloud/certificates/nddownloader.crt
-   ```
-
----
-
-## Step 4: Register the App on apps.nextcloud.com
-
-1. Log in to [apps.nextcloud.com](https://apps.nextcloud.com).
-2. Navigate to [Register new app](https://apps.nextcloud.com/developer/apps/new).
-3. Fill in the form:
-   - **App ID:** `nddownloader`
-   - **Certificate:** Paste the entire contents of `~/.nextcloud/certificates/nddownloader.crt`.
-   - **Signature:** Generate a signature over your app ID by running:
-     ```bash
-     echo -n "nddownloader" | openssl dgst -sha512 -sign ~/.nextcloud/certificates/nddownloader.key | openssl base64
-     ```
-     Copy the resulting base64 string and paste it into the **Signature** field.
-4. Click **Register App**.
-
----
-
-## Step 5: Configure GitHub Secrets for Automated Releases
-
-To let GitHub Actions automatically package and sign your releases on every version tag:
-
-1. Go to your GitHub repository: `https://github.com/NotUrNio/ND-Nextcloud`.
-2. Navigate to **Settings** &rarr; **Secrets and variables** &rarr; **Actions**.
-3. Click **New repository secret**:
-   - **Name:** `APP_PRIVATE_KEY`
-   - **Secret:** Paste the entire contents of your private key `nddownloader.key` (including `-----BEGIN PRIVATE KEY-----` and `-----END PRIVATE KEY-----`).
-4. (Optional) If using automated store upload:
-   - Go to [apps.nextcloud.com/account/token](https://apps.nextcloud.com/account/token) and generate an API Token.
-   - Add secret `APPSTORE_TOKEN` with the generated token.
-
----
-
-## Step 6: Creating a Release
-
-### Method A: Automated via Git Tag (Recommended)
-
-1. Verify `version` in `appinfo/info.xml` and update `CHANGELOG.md`:
-   ```xml
-   <version>1.0.0</version>
-   ```
-2. Commit your changes:
-   ```bash
-   git commit -am "chore(release): prepare v1.0.0"
-   ```
-3. Tag and push:
-   ```bash
-   git tag v1.0.0
-   git push origin v1.0.0
-   ```
-4. GitHub Actions will automatically:
-   - Run linter and PHPUnit unit tests.
-   - Package `nddownloader.tar.gz` with top-level `nddownloader/` folder.
-   - Sign the tarball with `APP_PRIVATE_KEY` and output `nddownloader.tar.gz.sig`.
-   - Create a GitHub Release with assets attached.
-
-### Method B: Manual Local Packaging & Signing
-
-If you prefer to build and sign on your local machine:
-
-```bash
-# 1. Build the tarball
-make build
-# (or: bash scripts/build-release.sh)
-
-# 2. Sign the archive
-openssl dgst -sha512 -sign ~/.nextcloud/certificates/nddownloader.key build/nddownloader.tar.gz | openssl base64 > build/nddownloader.tar.gz.sig
-
-# Print signature
-cat build/nddownloader.tar.gz.sig
-```
-
----
-
-## Step 7: Publish Release to the App Store
-
-1. Go to [Upload App Release](https://apps.nextcloud.com/developer/apps/releases/new).
-2. Enter the details:
-   - **Download URL:** The direct link to `nddownloader.tar.gz` attached to your GitHub release, e.g.:
-     `https://github.com/NotUrNio/ND-Nextcloud/releases/download/v1.0.0/nddownloader.tar.gz`
-   - **Signature:** The base64 signature string from `nddownloader.tar.gz.sig` (either from GitHub Release assets or generated manually via OpenSSL).
-   - **Nightly:** Leave unchecked.
-3. Click **Add release**.
-4. The App Store will download the archive, verify the signature against your public certificate, validate `appinfo/info.xml`, and publish the release immediately!
-
----
-
-## Step 8: Certificate Renewal & Troubleshooting
-
-### Lost or Compromised Key
-If your private key is ever compromised:
-1. Submit a PR to `nextcloud/app-certificate-requests` replacing `nddownloader.csr` with a newly generated CSR.
-2. The Nextcloud team will revoke the old certificate and issue a new one.
-3. Re-register on the App Store (`apps.nextcloud.com/developer/apps/new`).
-
-### Archive Validation Errors
-- The App Store requires **strictly one top-level directory** in the tarball, matching the app ID (`nddownloader/`).
-- `appinfo/info.xml` must strictly conform to `info.xsd` (`<php>` before `<nextcloud>`, valid `<licence>`, description wrapped in CDATA).
+`docs/PUBLISH_AUDIT.md` is historical upstream material and is not a current approval or verification report. The screenshots referenced in app metadata also predate the dual-backend interface and must be updated before a public store submission.

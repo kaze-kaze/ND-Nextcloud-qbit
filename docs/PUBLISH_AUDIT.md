@@ -1,5 +1,7 @@
 # Nextcloud App Store Publication Audit: ND Downloader (`nddownloader`)
 
+> Historical upstream 1.x audit. This document predates the dual-backend 2.0 implementation and is retained for provenance, not as a current compatibility or publication report. Several version, API, and App Store claims below are outdated. Use README.md and RELEASING.md for this fork; retaining the app ID does not grant upstream signing or publishing credentials.
+
 **Audit Date:** October 2026  
 **Target Nextcloud Versions:** Nextcloud 28.x – Nextcloud 31.x  
 **Target Repository:** [NotUrNio/ND-Nextcloud](https://github.com/NotUrNio/ND-Nextcloud)  
