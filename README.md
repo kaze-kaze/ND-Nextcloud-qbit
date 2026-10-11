@@ -87,7 +87,7 @@ Use AIO's documented `NEXTCLOUD_MOUNT` configuration on the mastercontainer to e
 - Transient failures retain the task and use bounded retry delays. **Import / Retry import** explicitly queues another attempt. Closing the browser does not stop server-side jobs.
 - Existing destination files are not overwritten. Names are chosen once and recorded; content and file identity are checked when resuming an interrupted import.
 - Submitting a torrent already owned by the same user reuses that task. Torrents owned by another user or created outside this app are not automatically adopted.
-- **Remove task** retains staging data by default. Explicit source deletion waits until the downloader confirms task removal and is limited to the recorded files inside the task directory. A pending removal is shown as pending until confirmed. Neither mode deletes the imported Nextcloud copy.
+- **Remove task** opens a confirmation dialog in both the Downloads page and Files dialog. The **Also delete the source files staged in the downloader** option is unchecked by default; selecting it changes the confirmation button to explicitly include source deletion. Canceling sends no request. Source deletion waits until the downloader confirms task removal and is limited to the recorded files inside the task directory. A pending removal is shown as pending until confirmed. Neither mode deletes the imported Nextcloud copy. Legacy tasks offer history removal only.
 
 Keep downloader sessions persistent. For aria2, configure session loading/saving and retain completed results long enough for the app to import them; automatic history purging can remove information the importer still needs.
 
@@ -95,7 +95,7 @@ Keep downloader sessions persistent. For aria2, configure session loading/saving
 
 Administrators can set domain allow/deny lists, private-network access, and a per-user active-task limit shared across both downloaders. Settings are saved together so policy changes are applied consistently.
 
-URL checks apply to submitted direct URLs and remote torrent metadata URLs. Loopback, link-local, and metadata targets remain blocked; private subnets require an explicit setting. HTTP redirects are disabled for direct aria2 downloads and qBittorrent metadata retrieval: submit the final URL instead.
+URL checks apply to submitted direct URLs and remote torrent metadata URLs. IPv4-mapped IPv6 literals and DNS answers use the same policy as their embedded IPv4 address, regardless of textual spelling. Loopback, unspecified, link-local metadata, multicast, and reserved IPv4 targets remain blocked. Private subnets and the shared `100.64.0.0/10` range require the private-network setting. HTTP redirects are disabled for direct aria2 downloads and qBittorrent metadata retrieval: submit the final URL instead.
 
 These checks are not a network sandbox. Torrent trackers, peers, and webseeds, and DNS changes between validation and use, are outside the guarantee of the URL validator. Apply network-level egress controls to downloaders when that boundary is required. Downloader credentials are sent only to the configured backend endpoint, never to a torrent metadata URL.
 
@@ -121,6 +121,8 @@ node --check js/admin-settings.js
 ```
 
 The tests cover downloader protocol handling, settings, ownership, duplicate torrents, retry/removal state, and filesystem import boundaries. Some URL policy tests resolve public hostnames and need DNS access.
+
+For a manual browser check of the removal confirmation component, serve the repository on loopback (for example, `php -S 127.0.0.1:8765 -t .`) and open `/tests/frontend/delete-confirmation-component.html`. The harness uses the real shared dialog without calling a downloader API. Check both full Nextcloud entry points separately when changing their handlers or asset loading.
 
 `docker-compose.test.yml` and `tests/integration/run.sh` provide an isolated Nextcloud/MariaDB/aria2/qBittorrent environment with loopback-only access. The integration smoke creates local test downloads, checks import through Nextcloud storage, and retains sources for seeding. Use the script's help output for setup, existing-project checks, and scoped cleanup. Test credentials are local-development fixtures, not deployment secrets.
 

@@ -5,6 +5,18 @@ All notable changes to **ND Downloader** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-10-11
+
+### Fixed
+- Normalize IPv4-mapped IPv6 addresses in binary before applying URL restrictions, covering expanded, compressed, dotted and hexadecimal spellings.
+- Treat `100.64.0.0/10` as private-network traffic and reject non-unicast addresses consistently.
+- Add an explicit source-file cleanup choice to both task-removal interfaces, defaulting to retaining source data. Canceling performs no removal, and imported Nextcloud files are preserved.
+
+### Tests
+- Add offline URL-policy regressions, including range boundaries and rejection before any torrent metadata HTTP request.
+- Verify both real Nextcloud removal interfaces for retained sources, explicit cleanup, cancellation, and legacy history.
+- Add a standalone shared-dialog browser harness for default choices, cleanup confirmation, Escape cancellation, and small-screen checks.
+
 ## [2.0.0] - 2026-10-11
 
 ### Added
