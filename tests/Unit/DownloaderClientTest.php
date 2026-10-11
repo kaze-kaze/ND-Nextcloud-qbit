@@ -253,6 +253,26 @@ class DownloaderClientTest {
 		assert(!str_contains($client->requests[0]['url'], '/mdxp'));
 	}
 
+	public function testAria2PausedSeederRemainsImportableButVerificationBlocksImport(): void {
+		$task = [
+			'gid' => '1234567890abcdef', 'status' => 'paused', 'seeder' => 'true',
+			'totalLength' => '26', 'completedLength' => '26', 'dir' => '/downloads/task',
+			'files' => [['path' => '/downloads/task/file.txt', 'length' => '26',
+				'completedLength' => '26', 'selected' => 'true']],
+		];
+		$responses = [];
+		foreach ([false, true] as $checking) {
+			$responses[] = ['status' => 200, 'body' => json_encode(['result' =>
+				array_replace($task, ['verifyIntegrityPending' => $checking])], JSON_THROW_ON_ERROR), 'headers' => []];
+		}
+		$client = $this->aria2(new DownloaderClientTestHttpClient($responses));
+		$paused = $client->fetchTask($task['gid']);
+		assert($paused['status'] === 'paused' && $paused['downloadComplete'] === true);
+		assert($paused['canResume'] === true && $paused['seeding'] === false);
+		$checking = $client->fetchTask($task['gid']);
+		assert($checking['status'] === 'checking' && $checking['downloadComplete'] === false);
+	}
+
 	public function testAria2DuplicateDetectionThrowsBackendGid(): void {
 		$hash = str_repeat('f', 40);
 		$gid = '1234567890abcdef';

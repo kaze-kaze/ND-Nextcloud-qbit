@@ -265,10 +265,8 @@ final class Aria2Client extends AbstractDownloaderClient {
 		$statusRaw = (string)($task['status'] ?? '');
 		$completed = $this->positiveInt($task['completedLength'] ?? 0);
 		$total = $this->positiveInt($task['totalLength'] ?? 0);
-		$seeding = $statusRaw === 'active'
-			&& $this->bool($task['seeder'] ?? $task['bittorrent']['seeder'] ?? false)
-			&& $total > 0
-			&& $completed >= $total;
+		$isSeeder = $this->bool($task['seeder'] ?? $task['bittorrent']['seeder'] ?? false);
+		$seeding = $statusRaw === 'active' && $isSeeder && $total > 0 && $completed >= $total;
 		$verificationPending = $this->bool($task['verifyIntegrityPending'] ?? false);
 		$isBitTorrent = isset($task['infoHash']) || isset($task['bittorrent']);
 		$downloadComplete = false;
@@ -315,7 +313,8 @@ final class Aria2Client extends AbstractDownloaderClient {
 		}
 		$selectedFiles = array_values(array_filter($files, static fn (array $file): bool => $file['selected']));
 		$allSelectedFilesComplete = $selectedFiles !== [] && count(array_filter($selectedFiles, static fn (array $file): bool => $file['completed'])) === count($selectedFiles);
-		$downloadComplete = ($statusRaw === 'complete' || $seeding) && $allSelectedFilesComplete && !$verificationPending;
+		$downloadComplete = ($statusRaw === 'complete' || $seeding || ($statusRaw === 'paused' && $isSeeder))
+			&& $allSelectedFilesComplete && !$verificationPending;
 		if ($followedBy !== []) {
 			$downloadComplete = false;
 			$status = 'metadata';
