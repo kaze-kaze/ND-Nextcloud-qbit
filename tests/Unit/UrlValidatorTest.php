@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace OCA\NdDownloader\Tests\Unit;
 
 use InvalidArgumentException;
+use OCA\NdDownloader\Service\TaskInputService;
 use OCA\NdDownloader\Service\UrlValidator;
+use OCP\Http\Client\IClientService;
 use OCP\IConfig;
 
 class UrlValidatorTest {
@@ -134,6 +136,122 @@ class UrlValidatorTest {
             throw new \Exception('Expected example.com to be blocked by allowlist');
         } catch (InvalidArgumentException $e) {
             assert(str_contains($e->getMessage(), 'allowlist'));
+        }
+    }
+
+    /** Equivalent literal spellings must receive the same policy decision without DNS or HTTP. */
+    private function ipv4Forms(string $ip): array {
+        $words = array_values(unpack('n2', inet_pton($ip)));
+        $hex = sprintf('%x:%x', ...$words);
+        return [
+            $ip,
+            '::ffff:' . $ip,
+            '::ffff:' . $hex,
+            '0:0:0:0:0:ffff:' . $ip,
+            '0:0:0:0:0:ffff:' . $hex,
+            sprintf('0000:0000:0000:0000:0000:FFFF:%04X:%04X', ...$words),
+        ];
+    }
+
+    private function ipUrl(string $ip): string {
+        return 'http://' . (str_contains($ip, ':') ? '[' . $ip . ']' : $ip) . '/fixture';
+    }
+
+    private function assertIpBlocked(UrlValidator $validator, string $ip): void {
+        try {
+            $validator->validate($this->ipUrl($ip));
+        } catch (InvalidArgumentException) {
+            return;
+        }
+        throw new \RuntimeException('Restricted address accepted: ' . $ip);
+    }
+
+    public function testMappedLoopbackAndMetadataAreBlockedRegardlessOfPrivatePolicy(): void {
+        foreach ([false, true] as $allowPrivate) {
+            $validator = new UrlValidator($this->createConfig([
+                'downloaders_v2' => json_encode(['allowPrivateNetwork' => $allowPrivate], JSON_THROW_ON_ERROR),
+            ]));
+            foreach (['127.0.0.1', '127.255.255.255', '0.0.0.0', '0.1.2.3', '169.254.169.254', '169.254.255.255'] as $ip) {
+                foreach ($this->ipv4Forms($ip) as $form) {
+                    $this->assertIpBlocked($validator, $form);
+                }
+            }
+        }
+    }
+
+    public function testMappedPrivateAddressesFollowThePrivateNetworkPolicy(): void {
+        foreach ([false, true] as $allowPrivate) {
+            $validator = new UrlValidator($this->createConfig(['allow_private_network' => $allowPrivate ? 'yes' : 'no']));
+            foreach (['10.0.0.1', '172.16.0.1', '172.31.255.255', '192.168.1.2'] as $ip) {
+                foreach ($this->ipv4Forms($ip) as $form) {
+                    if ($allowPrivate) {
+                        $validator->validate($this->ipUrl($form));
+                    } else {
+                        $this->assertIpBlocked($validator, $form);
+                    }
+                }
+            }
+        }
+    }
+
+    public function testCarrierGradeNatRangeIsPrivateIncludingBothBoundaries(): void {
+        $blocked = new UrlValidator($this->createConfig());
+        $allowed = new UrlValidator($this->createConfig([
+            'downloaders_v2' => '{"allowPrivateNetwork":true}',
+        ]));
+        foreach (['100.64.0.0', '100.64.0.1', '100.100.100.100', '100.127.255.255'] as $ip) {
+            foreach ($this->ipv4Forms($ip) as $form) {
+                $this->assertIpBlocked($blocked, $form);
+                $allowed->validate($this->ipUrl($form));
+            }
+        }
+        foreach (['100.63.255.255', '100.128.0.0'] as $ip) {
+            foreach ($this->ipv4Forms($ip) as $form) {
+                $blocked->validate($this->ipUrl($form));
+            }
+        }
+    }
+
+    public function testPublicMappedIpv4AndNativeIpv6RemainAllowed(): void {
+        $validator = new UrlValidator($this->createConfig());
+        foreach (['8.8.8.8', '1.1.1.1', '172.15.255.255', '172.32.0.0'] as $ip) {
+            foreach ($this->ipv4Forms($ip) as $form) {
+                $validator->validate($this->ipUrl($form));
+            }
+        }
+        $validator->validate($this->ipUrl('2606:4700:4700::1111'));
+    }
+
+    public function testNonUnicastAddressesAreAlwaysBlockedInBothFamilies(): void {
+        $validator = new UrlValidator($this->createConfig(['allow_private_network' => 'yes']));
+        foreach (['224.0.0.0', '239.255.255.255', '240.0.0.0', '255.255.255.255'] as $ip) {
+            foreach ($this->ipv4Forms($ip) as $form) {
+                $this->assertIpBlocked($validator, $form);
+            }
+        }
+        foreach (['ff02::1', 'ff0e::1', 'ffff::1', '::1', '::', 'fe80::1'] as $ip) {
+            $this->assertIpBlocked($validator, $ip);
+        }
+    }
+
+    public function testBlockedMappedUrlsNeverReachTorrentFetchForEitherBackend(): void {
+        $clients = new class implements IClientService {
+            public int $calls = 0;
+            public function newClient() {
+                $this->calls++;
+                throw new \LogicException('No HTTP request is permitted in this test');
+            }
+        };
+        $inputs = new TaskInputService(new UrlValidator($this->createConfig()), $clients);
+        foreach (['aria2', 'qbittorrent'] as $backend) {
+            foreach (['0:0:0:0:0:ffff:7f00:1', '0:0:0:0:0:ffff:a9fe:a9fe', '100.64.0.1'] as $ip) {
+                try {
+                    $inputs->prepare(['kind' => 'url', 'url' => $this->ipUrl($ip)], $backend);
+                    throw new \RuntimeException('Blocked source passed preparation for ' . $backend);
+                } catch (InvalidArgumentException) {
+                    assert($clients->calls === 0, 'Blocked source must be rejected before any HTTP client is created');
+                }
+            }
         }
     }
 

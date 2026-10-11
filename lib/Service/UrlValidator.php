@@ -203,22 +203,25 @@ class UrlValidator {
     }
 
     private function validateIpAddress(string $ip, bool $allowPrivate): void {
-        // Handle IPv4-mapped IPv6 (::ffff:192.168.1.1)
-        if (str_starts_with(strtolower($ip), '::ffff:')) {
-            $ip = substr($ip, 7);
-        }
-
-        $isIpv4 = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
-        $isIpv6 = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
-
-        if (!$isIpv4 && !$isIpv6) {
+        $packed = @inet_pton($ip);
+        if ($packed === false) {
             throw new InvalidArgumentException("Invalid IP address: {$ip}");
         }
 
-        if ($isIpv4) {
-            $this->validateIpv4($ip, $allowPrivate);
+        // Match ::ffff:0:0/96 in binary so compressed, expanded, mixed-case and
+        // dotted/hexadecimal spellings all inherit the embedded IPv4 policy.
+        if (strlen($packed) === 16 && substr($packed, 0, 12) === str_repeat("\0", 10) . "\xff\xff") {
+            $packed = substr($packed, 12);
+        }
+        $canonical = inet_ntop($packed);
+        if ($canonical === false) {
+            throw new InvalidArgumentException("Invalid IP address: {$ip}");
+        }
+
+        if (strlen($packed) === 4) {
+            $this->validateIpv4($canonical, $allowPrivate);
         } else {
-            $this->validateIpv6($ip, $allowPrivate);
+            $this->validateIpv6($canonical, $allowPrivate);
         }
     }
 
@@ -244,17 +247,19 @@ class UrlValidator {
         }
 
         // Broadcast / Multicast / Reserved (224.0.0.0/4 and above) - ALWAYS BLOCKED
-        if (($long & 0xF0000000) === 0xE0000000 || $long === -1) {
+        if (($long & 0xE0000000) === 0xE0000000) {
             throw new InvalidArgumentException("Multicast/broadcast address blocked: {$ip}");
         }
 
-        // Private RFC1918 ranges:
+        // Private RFC1918 ranges and RFC6598 shared address space:
         // 10.0.0.0/8 (0x0A000000)
         // 172.16.0.0/12 (0xAC100000 to 0xAC1FFFFF)
         // 192.168.0.0/16 (0xC0A80000)
+        // 100.64.0.0/10 (0x64400000 to 0x647FFFFF)
         $isPrivate = (($long & 0xFF000000) === 0x0A000000)
             || (($long & 0xFFF00000) === 0xAC100000)
-            || (($long & 0xFFFF0000) === 0xC0A80000);
+            || (($long & 0xFFFF0000) === 0xC0A80000)
+            || (($long & 0xFFC00000) === 0x64400000);
 
         if ($isPrivate && !$allowPrivate) {
             throw new InvalidArgumentException("Private network address blocked: {$ip}");
@@ -280,6 +285,11 @@ class UrlValidator {
         // Link-local: fe80::/10 - ALWAYS BLOCKED
         if ((ord($packed[0]) === 0xfe) && ((ord($packed[1]) & 0xc0) === 0x80)) {
             throw new InvalidArgumentException("IPv6 link-local address blocked: {$ip}");
+        }
+
+        // Multicast ff00::/8 - ALWAYS BLOCKED
+        if (ord($packed[0]) === 0xff) {
+            throw new InvalidArgumentException("IPv6 multicast address blocked: {$ip}");
         }
 
         // Unique local (private): fc00::/7 (fc00:: to fdff::)
