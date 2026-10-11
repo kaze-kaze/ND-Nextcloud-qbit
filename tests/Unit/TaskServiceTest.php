@@ -1,0 +1,707 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OCA\NdDownloader\Tests\Unit;
+
+use OCA\NdDownloader\Downloader\DownloaderInterface;
+use OCA\NdDownloader\Downloader\DuplicateDownloadException;
+use OCA\NdDownloader\Service\DownloaderConfig;
+use OCA\NdDownloader\Service\DownloaderRegistry;
+use OCA\NdDownloader\Service\StorageSyncService;
+use OCA\NdDownloader\Service\TaskException;
+use OCA\NdDownloader\Service\TaskInputService;
+use OCA\NdDownloader\Service\TaskOwnershipService;
+use OCA\NdDownloader\Service\TaskService;
+use OCA\NdDownloader\Service\UrlValidator;
+use OCP\BackgroundJob\IJobList;
+use OCP\Files\Folder;
+use OCP\Files\IRootFolder;
+use OCP\Http\Client\IClientService;
+use OCP\IConfig;
+use OCP\Lock\ILockingProvider;
+use OCP\Security\ICrypto;
+use Psr\Log\LoggerInterface;
+use RuntimeException;
+
+class TaskServiceTest {
+    private const MAGNET = 'magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=example';
+
+    private function createFixture(int $taskLimit = 5, string $defaultDownloader = 'aria2'): array {
+        $store = new TaskServiceTestMemoryConfig();
+        $crypto = new TaskServiceTestCrypto();
+        $config = new DownloaderConfig($store, $crypto);
+        $config->save([
+            'aria2' => [
+                'enabled' => true,
+                'endpoint' => 'https://aria.example/rpc',
+                'secret' => 'aria-secret-cleartext',
+            ],
+            'qbittorrent' => [
+                'enabled' => true,
+                'endpoint' => 'https://qbit.example',
+                'username' => 'qbit-user',
+                'password' => 'qbit-password-cleartext',
+            ],
+        ], $defaultDownloader, ['maxActiveTasksPerUser' => $taskLimit]);
+
+        $repository = new TaskServiceTestRepository();
+        $aria2 = new TaskServiceTestDownloader('aria2');
+        $qbittorrent = new TaskServiceTestDownloader('qbittorrent');
+        $registry = new TaskServiceTestDownloaderRegistry($config, [
+            'aria2' => $aria2,
+            'qbittorrent' => $qbittorrent,
+        ]);
+        $locks = new TaskServiceTestLockingProvider();
+        $storage = new TaskServiceTestStorage($locks);
+        $jobs = new TaskServiceTestJobList();
+        $rootFolder = new class implements IRootFolder {
+            public function getUserFolder(string $userId): Folder {
+                return new Folder('/users/' . $userId);
+            }
+        };
+        $httpClients = new class implements IClientService {
+            public function newClient() {
+                throw new RuntimeException('Unexpected HTTP client use in a Magnet test');
+            }
+        };
+        $inputs = new TaskInputService(new UrlValidator($store), $httpClients);
+        $logger = new TaskServiceTestLogger();
+        $service = new TaskService($registry, $config, $repository, $storage, $inputs, $rootFolder, $locks, $jobs, $logger);
+
+        return [
+            'service' => $service, 'config' => $config, 'store' => $store, 'repository' => $repository,
+            'aria2' => $aria2, 'qbittorrent' => $qbittorrent, 'registry' => $registry,
+            'storage' => $storage, 'jobs' => $jobs, 'locks' => $locks,
+        ];
+    }
+
+    private function seedTask(
+        array $fixture,
+        string $taskId = 'local-task',
+        string $userId = 'alice',
+        string $downloader = 'aria2',
+        string $backendId = 'remote-task',
+        array $remoteChanges = [],
+        array $recordChanges = []
+    ): array {
+        $config = $fixture['config'];
+        $backend = $config->getBackend($downloader);
+        $sourceDir = $backend['downloadDir'] . '/nddownloader/' . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
+        $record = array_replace([
+            'task_id' => $taskId, 'user_id' => $userId, 'target_folder' => '',
+            'created_at' => time() - 600, 'updated_at' => time() - 600, 'synced' => false,
+            'downloader' => $downloader, 'backend_id' => $backendId, 'backend_instance' => $backend['instanceId'],
+            'source_dir' => $sourceDir, 'submission_ref' => 'reference-' . $taskId,
+            'task_name' => 'Example download', 'task_status' => 'downloading', 'import_state' => 'pending',
+            'import_error' => '', 'retry_count' => 0, 'next_attempt' => 0, 'delete_pending' => false,
+            'delete_files' => false, 'source_manifest' => null, 'snapshot' => '{}', 'destination' => '',
+        ], $recordChanges);
+        $fixture['repository']->createTask($record);
+
+        $remote = array_replace(
+            TaskServiceTestDownloader::taskData($backendId, $record['source_dir']),
+            $remoteChanges
+        );
+        $fixture[$downloader]->putTask($backendId, $remote);
+
+        return $record;
+    }
+
+    private function expectTaskException(callable $callback, int $status = 409): TaskException {
+        try {
+            $callback();
+        } catch (TaskException $e) {
+            assert($e->httpStatus === $status);
+            return $e;
+        }
+
+        throw new \Exception('Expected TaskException with HTTP status ' . $status);
+    }
+
+    public function testRoutesBothBackendsAndChangingDefaultLeavesExistingTaskPinned(): void {
+        $fixture = $this->createFixture();
+        $service = $fixture['service'];
+
+        $ariaTask = $service->create('alice', ['kind' => 'magnet', 'magnet' => self::MAGNET]);
+        assert($ariaTask['downloader'] === 'aria2');
+        assert(count($fixture['aria2']->submissions) === 1);
+        assert(count($fixture['qbittorrent']->submissions) === 0);
+
+        $fixture['config']->save([], 'qbittorrent');
+        $qbitTask = $service->create('alice', ['kind' => 'magnet', 'magnet' => self::MAGNET]);
+        assert($qbitTask['downloader'] === 'qbittorrent');
+        assert(count($fixture['qbittorrent']->submissions) === 1);
+
+        $oldTask = $service->get('alice', $ariaTask['id']);
+        assert($oldTask['downloader'] === 'aria2');
+        assert($oldTask['backendId'] === $ariaTask['backendId']);
+        assert($fixture['repository']->getTask($ariaTask['id'])['downloader'] === 'aria2');
+        assert($fixture['aria2']->lastSubmitted['input']['kind'] === 'magnet');
+        assert($fixture['qbittorrent']->lastSubmitted['input']['kind'] === 'magnet');
+    }
+
+    public function testTaskOwnershipFailureIsReportedAsNotFound(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, 'alice-task', 'alice');
+
+        $this->expectTaskException(fn () => $fixture['service']->get('bob', $record['task_id']), 404);
+        assert($fixture['aria2']->fetchCalls === []);
+    }
+
+    public function testDuplicateTorrentReusesSameUsersTaskAndRejectsAnotherUsersTask(): void {
+        $fixture = $this->createFixture();
+        $existing = $this->seedTask($fixture, 'existing-task', 'alice', 'aria2', 'aria-existing');
+        $fixture['aria2']->duplicateBackendId = 'aria-existing';
+
+        $reused = $fixture['service']->create('alice', ['kind' => 'magnet', 'magnet' => self::MAGNET]);
+        assert($reused['id'] === $existing['task_id']);
+        assert($reused['backendId'] === 'aria-existing');
+        assert($fixture['repository']->getUserTaskIds('alice') === ['existing-task']);
+
+        $this->expectTaskException(fn () => $fixture['service']->create('bob', ['kind' => 'magnet', 'magnet' => self::MAGNET]));
+        assert($fixture['repository']->getUserTaskIds('bob') === []);
+        assert($fixture['repository']->getUserTaskIds('alice') === ['existing-task']);
+    }
+
+    public function testListReportsMissingRemoteTaskWithoutMarkingBackendOffline(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture);
+        $fixture['aria2']->forgetTask((string)$record['backend_id']);
+
+        $listed = $fixture['service']->list('alice');
+        assert(count($listed) === 1);
+        assert($listed[0]['status'] === 'missing');
+        assert($listed[0]['backendAvailable'] === true);
+        assert($listed[0]['error'] === 'Task no longer exists in the downloader');
+    }
+
+    public function testMismatchedRemoteDirectoryIsOfflineInGetAndList(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: ['saveDir' => '/downloads/someone-elses-task']);
+
+        $single = $fixture['service']->get('alice', $record['task_id']);
+        $listed = $fixture['service']->list('alice')[0];
+        foreach ([$single, $listed] as $task) {
+            assert($task['status'] === 'offline');
+            assert($task['backendAvailable'] === false);
+            assert($task['canPause'] === false);
+            assert($task['canResume'] === false);
+        }
+        assert($fixture['repository']->getTask($record['task_id'])['backend_id'] === $record['backend_id']);
+    }
+
+    public function testDirectoryMatchIgnoresOnlyTrailingSlash(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: ['saveDir' => '']);
+        $remote = $fixture['aria2']->tasks[$record['backend_id']];
+        $remote['saveDir'] = $record['source_dir'] . '///';
+        $fixture['aria2']->putTask((string)$record['backend_id'], $remote);
+
+        assert($fixture['service']->get('alice', $record['task_id'])['status'] === 'downloading');
+
+        $remote['saveDir'] = $record['source_dir'] . '-other';
+        $fixture['aria2']->putTask((string)$record['backend_id'], $remote);
+        assert($fixture['service']->get('alice', $record['task_id'])['status'] === 'offline');
+    }
+
+    public function testDisabledBackendAndRestoredEndpointIsolateAndRecoverOldTasks(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture);
+        $config = $fixture['config'];
+        $original = $config->getBackend('aria2');
+
+        $config->save(['aria2' => ['enabled' => false]]);
+        assert($fixture['service']->get('alice', $record['task_id'])['status'] === 'offline');
+        assert(count($fixture['aria2']->fetchCalls) === 0);
+
+        $config->save(['aria2' => ['enabled' => true]]);
+        assert($fixture['service']->get('alice', $record['task_id'])['status'] === 'downloading');
+
+        $config->save(['aria2' => ['endpoint' => 'https://aria-temporary.example/rpc']]);
+        assert($fixture['service']->get('alice', $record['task_id'])['status'] === 'offline');
+        assert($fixture['repository']->getTask($record['task_id'])['backend_instance'] === $record['backend_instance']);
+
+        $config->save(['aria2' => ['endpoint' => $original['endpoint']]]);
+        assert($config->getBackend('aria2')['instanceId'] === $record['backend_instance']);
+        assert($fixture['service']->get('alice', $record['task_id'])['status'] === 'downloading');
+    }
+
+    public function testActiveTaskLimitCountsAcrossBackends(): void {
+        $fixture = $this->createFixture(taskLimit: 1);
+        $this->seedTask($fixture, 'aria-active', 'alice', 'aria2', 'aria-active');
+
+        $error = $this->expectTaskException(
+            fn () => $fixture['service']->create('alice', ['kind' => 'magnet', 'magnet' => self::MAGNET], 'qbittorrent'),
+            429
+        );
+        assert(str_contains($error->getMessage(), 'Active download limit reached'));
+        assert($fixture['qbittorrent']->submissions === []);
+        assert($fixture['repository']->getUserTaskIds('alice') === ['aria-active']);
+    }
+
+    public function testImportFailureIsRedactedRetriedAndImportedTasksAreIdempotent(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: [
+            'status' => 'completed',
+            'downloadComplete' => true,
+            'files' => [['path' => '/downloads/example.bin', 'relativePath' => 'example.bin', 'size' => 12]],
+        ]);
+        $fixture['storage']->syncException = new RuntimeException('Import failed with aria-secret-cleartext');
+
+        $before = time();
+        $fixture['service']->process($record['task_id']);
+        $afterFailure = $fixture['repository']->getTask($record['task_id']);
+        assert($afterFailure['import_state'] === 'failed');
+        assert($afterFailure['retry_count'] === 1);
+        assert($afterFailure['next_attempt'] >= $before + 120);
+        assert($afterFailure['next_attempt'] <= $before + 123);
+        assert(str_contains($afterFailure['import_error'], '[redacted]'));
+        assert(!str_contains($afterFailure['import_error'], 'aria-secret-cleartext'));
+        assert(count($fixture['storage']->syncCalls) === 1);
+
+        $fixture['repository']->updateTask($record['task_id'], ['next_attempt' => 0]);
+        $fixture['storage']->syncException = null;
+        $fixture['service']->process($record['task_id']);
+        $imported = $fixture['repository']->getTask($record['task_id']);
+        assert($imported['import_state'] === 'imported');
+        assert($imported['synced'] === true);
+        assert($imported['retry_count'] === 0);
+        assert($imported['destination'] === 'Downloads/Example download');
+        assert(count($fixture['storage']->syncCalls) === 2);
+
+        $queuedBefore = count($fixture['jobs']->jobs);
+        $fixture['service']->queueImport('alice', $record['task_id']);
+        $fixture['service']->process($record['task_id']);
+        assert(count($fixture['jobs']->jobs) === $queuedBefore);
+        assert(count($fixture['storage']->syncCalls) === 2);
+    }
+
+    public function testImportsUseExclusiveLockScopedToUserAndTargetFolder(): void {
+        $fixture = $this->createFixture();
+        $target = hash('sha256', 'nddownloader/destination:alice:Movies');
+        $otherTarget = hash('sha256', 'nddownloader/destination:alice:Pictures');
+        $otherUser = hash('sha256', 'nddownloader/destination:bob:Movies');
+
+        $this->seedTask($fixture, 'alice-movie-1', 'alice', 'aria2', 'remote-movie-1', [
+            'status' => 'completed', 'downloadComplete' => true,
+        ], ['target_folder' => 'Movies']);
+        $this->seedTask($fixture, 'alice-movie-2', 'alice', 'aria2', 'remote-movie-2', [
+            'status' => 'completed', 'downloadComplete' => true,
+        ], ['target_folder' => 'Movies']);
+        $this->seedTask($fixture, 'alice-pictures', 'alice', 'aria2', 'remote-pictures', [
+            'status' => 'completed', 'downloadComplete' => true,
+        ], ['target_folder' => 'Pictures']);
+        $this->seedTask($fixture, 'bob-movies', 'bob', 'aria2', 'remote-bob-movie', [
+            'status' => 'completed', 'downloadComplete' => true,
+        ], ['target_folder' => 'Movies']);
+
+        foreach (['alice-movie-1', 'alice-movie-2', 'alice-pictures', 'bob-movies'] as $id) {
+            $fixture['service']->process($id);
+        }
+
+        assert(in_array($target, $fixture['locks']->acquiredPaths, true));
+        assert(in_array($otherTarget, $fixture['locks']->acquiredPaths, true));
+        assert(in_array($otherUser, $fixture['locks']->acquiredPaths, true));
+        assert(count(array_filter($fixture['storage']->locksDuringSync, static fn (array $held): bool => in_array($target, $held, true))) === 2);
+        assert(count($fixture['storage']->syncCalls) === 4);
+        assert($fixture['locks']->held === []);
+    }
+
+    public function testRemovalWaitsForBackendConfirmationAndPreservesNextcloudFilesByDefault(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: [
+            'files' => [['path' => '/downloads/nddownloader/source/example.bin', 'relativePath' => 'example.bin', 'size' => 4]],
+        ], recordChanges: ['target_folder' => 'Movies']);
+        $fixture['aria2']->keepAfterRemove = true;
+        $fixture['storage']->nextcloudFiles['alice/Movies/example.bin'] = 'already imported';
+
+        $fixture['service']->remove('alice', $record['task_id'], false);
+        $pending = $fixture['repository']->getTask($record['task_id']);
+        assert($pending['delete_pending'] === true);
+        assert($pending['delete_files'] === false);
+        assert(isset($fixture['aria2']->tasks[$record['backend_id']]));
+        assert($fixture['storage']->deletedSources === []);
+        assert($fixture['storage']->nextcloudFiles['alice/Movies/example.bin'] === 'already imported');
+
+        $fixture['aria2']->keepAfterRemove = false;
+        $fixture['repository']->updateTask($record['task_id'], ['next_attempt' => 0]);
+        $fixture['service']->process($record['task_id']);
+        assert($fixture['repository']->getTask($record['task_id']) === null);
+        assert(!isset($fixture['aria2']->tasks[$record['backend_id']]));
+        assert($fixture['storage']->deletedSources === []);
+        assert($fixture['storage']->nextcloudFiles['alice/Movies/example.bin'] === 'already imported');
+    }
+
+    public function testSourceFilesAreDeletedOnlyAfterBackendRemovalIsConfirmed(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: [
+            'files' => [['path' => '/downloads/nddownloader/source/example.bin', 'relativePath' => 'example.bin', 'size' => 4]],
+        ]);
+        $fixture['aria2']->keepAfterRemove = true;
+
+        $fixture['service']->remove('alice', $record['task_id'], true);
+        assert($fixture['repository']->getTask($record['task_id'])['delete_pending'] === true);
+        assert($fixture['storage']->deletedSources === []);
+
+        $fixture['aria2']->keepAfterRemove = false;
+        $fixture['repository']->updateTask($record['task_id'], ['next_attempt' => 0]);
+        $fixture['service']->process($record['task_id']);
+
+        assert($fixture['repository']->getTask($record['task_id']) === null);
+        assert(count($fixture['storage']->deletedSources) === 1);
+        assert($fixture['storage']->deletedSources[0]['files'][0]['relativePath'] === 'example.bin');
+    }
+
+    public function testDeleteFilesIsRejectedWhenNoSourceManifestExists(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: ['files' => []], recordChanges: ['source_manifest' => null]);
+
+        $this->expectTaskException(fn () => $fixture['service']->remove('alice', $record['task_id'], true));
+
+        assert($fixture['repository']->getTask($record['task_id'])['delete_pending'] === false);
+        assert($fixture['aria2']->removeCalls === []);
+        assert($fixture['storage']->deletedSources === []);
+    }
+
+    public function testMismatchedRootDirectoryIsRejectedBeforeFollowingChildrenOrBinding(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, 'metadata-root-task', remoteChanges: [
+            'saveDir' => '/downloads/foreign-root',
+            'followedBy' => ['foreign-child'],
+        ]);
+        $fixture['aria2']->putTask('foreign-child', TaskServiceTestDownloader::taskData(
+            'foreign-child',
+            $record['source_dir'],
+            ['status' => 'downloading', 'canPause' => true]
+        ));
+
+        $this->expectTaskException(fn () => $fixture['service']->control('alice', $record['task_id'], 'pause'));
+
+        assert(!in_array('foreign-child', $fixture['aria2']->fetchCalls, true));
+        assert($fixture['repository']->getTask($record['task_id'])['backend_id'] === $record['backend_id']);
+        assert($fixture['aria2']->pauseCalls === []);
+    }
+
+    public function testMismatchedChildDirectoryStopsTraversalBeforeBindingOrControl(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, 'metadata-task', remoteChanges: [
+            'followedBy' => ['wrong-directory-child'],
+        ]);
+        $fixture['aria2']->putTask('wrong-directory-child', TaskServiceTestDownloader::taskData(
+            'wrong-directory-child',
+            '/downloads/another-task',
+            ['followedBy' => ['grandchild'], 'canPause' => true]
+        ));
+        $fixture['aria2']->putTask('grandchild', TaskServiceTestDownloader::taskData(
+            'grandchild',
+            $record['source_dir'],
+            ['canPause' => true]
+        ));
+
+        $this->expectTaskException(fn () => $fixture['service']->control('alice', $record['task_id'], 'pause'));
+
+        assert(in_array('wrong-directory-child', $fixture['aria2']->fetchCalls, true));
+        assert(!in_array('grandchild', $fixture['aria2']->fetchCalls, true));
+        assert($fixture['repository']->getTask($record['task_id'])['backend_id'] === $record['backend_id']);
+        assert($fixture['aria2']->pauseCalls === []);
+    }
+
+    public function testMismatchedDirectoryCannotTriggerBackendOrSourceFileRemoval(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: [
+            'saveDir' => '/downloads/foreign-task',
+            'files' => [['path' => '/downloads/foreign-task/example.bin', 'relativePath' => 'example.bin', 'size' => 4]],
+        ]);
+
+        $this->expectTaskException(fn () => $fixture['service']->remove('alice', $record['task_id'], true));
+
+        assert($fixture['repository']->getTask($record['task_id'])['delete_pending'] === false);
+        assert($fixture['aria2']->removeCalls === []);
+        assert($fixture['storage']->deletedSources === []);
+    }
+
+    public function testSubmissionIsNotBoundWhenReturnedTaskUsesAnotherDirectory(): void {
+        $fixture = $this->createFixture();
+        $fixture['aria2']->submitSaveDir = '/downloads/another-users-task';
+
+        try {
+            $fixture['service']->create('alice', ['kind' => 'magnet', 'magnet' => self::MAGNET]);
+        } catch (TaskException) {
+            // A rejected remote task may leave a pending local record for reconciliation.
+        }
+
+        $remoteId = $fixture['aria2']->lastSubmittedBackendId;
+        assert($remoteId !== null);
+        foreach ($fixture['repository']->getUserTasks('alice') as $record) {
+            assert($record['backend_id'] !== $remoteId);
+        }
+    }
+}
+
+class TaskServiceTestMemoryConfig implements IConfig {
+    private array $values = [];
+
+    public function getAppValue(string $app, string $key, $default = null) {
+        return $this->values[$app . ':' . $key] ?? $default;
+    }
+
+    public function setAppValue(string $app, string $key, $value) {
+        $this->values[$app . ':' . $key] = $value;
+    }
+
+    public function deleteAppValue(string $app, string $key) {
+        unset($this->values[$app . ':' . $key]);
+    }
+
+    public function getSystemValue(string $key, $default = null) {
+        return $default;
+    }
+}
+
+class TaskServiceTestCrypto implements ICrypto {
+    public function encrypt(string $plainText, string $passphrase = ''): string {
+        return 'enc:' . base64_encode($plainText);
+    }
+
+    public function decrypt(string $cipherText, string $passphrase = ''): string {
+        if (!str_starts_with($cipherText, 'enc:')) {
+            throw new RuntimeException('Invalid test ciphertext');
+        }
+        $plainText = base64_decode(substr($cipherText, 4), true);
+        if ($plainText === false) {
+            throw new RuntimeException('Invalid test ciphertext');
+        }
+        return $plainText;
+    }
+}
+
+class TaskServiceTestRepository extends TaskOwnershipService {
+    private array $records = [];
+
+    public function __construct() {
+    }
+
+    public function createTask(array $task): void {
+        $this->records[$task['task_id']] = $task;
+    }
+
+    public function getTask(string $taskId): ?array {
+        return $this->records[$taskId] ?? null;
+    }
+
+    public function findByBackend(string $downloader, string $instance, string $backendId): ?array {
+        foreach ($this->records as $record) {
+            if ($record['downloader'] === $downloader && $record['backend_instance'] === $instance
+                && $record['backend_id'] === $backendId) {
+                return $record;
+            }
+        }
+        return null;
+    }
+
+    public function getUserTasks(string $userId): array {
+        return array_values(array_filter($this->records, static fn (array $record): bool => $record['user_id'] === $userId));
+    }
+
+    public function getPendingTasks(int $limit = 100): array {
+        $pending = array_values(array_filter($this->records, static fn (array $record): bool =>
+            $record['downloader'] !== 'legacy' && ($record['import_state'] !== 'imported' || $record['delete_pending'])
+            && (int)$record['next_attempt'] <= time()));
+        return array_slice($pending, 0, $limit);
+    }
+
+    public function updateTask(string $taskId, array $fields): void {
+        if (!isset($this->records[$taskId])) {
+            return;
+        }
+        $this->records[$taskId] = array_replace($this->records[$taskId], $fields, ['updated_at' => time()]);
+    }
+
+    public function deleteTask(string $taskId): void {
+        unset($this->records[$taskId]);
+    }
+}
+
+class TaskServiceTestDownloaderRegistry extends DownloaderRegistry {
+    private DownloaderConfig $settings;
+    private array $clients;
+
+    public array $getCalls = [];
+
+    public function __construct(DownloaderConfig $settings, array $clients) {
+        $this->settings = $settings;
+        $this->clients = $clients;
+    }
+
+    public function get(string $id): DownloaderInterface {
+        $this->getCalls[] = $id;
+        $backend = $this->settings->getBackend($id);
+        if (!$backend['enabled'] || !$backend['configured']) {
+            throw new RuntimeException('Downloader is disabled or not configured');
+        }
+        if (!isset($this->clients[$id])) {
+            throw new RuntimeException('Test downloader is unavailable');
+        }
+        return $this->clients[$id];
+    }
+}
+
+class TaskServiceTestDownloader implements DownloaderInterface {
+    public array $tasks = [];
+    public array $submissions = [];
+    public array $fetchCalls = [];
+    public array $removeCalls = [];
+    public array $pauseCalls = [];
+    public array $resumeCalls = [];
+    public ?array $lastSubmitted = null;
+    public ?string $duplicateBackendId = null;
+    public ?string $submitSaveDir = null;
+    public ?string $lastSubmittedBackendId = null;
+    public bool $keepAfterRemove = false;
+
+    private int $nextId = 0;
+
+    public function __construct(private string $id) {
+    }
+
+    public static function taskData(string $backendId, string $saveDir, array $changes = []): array {
+        return array_replace([
+            'backendId' => $backendId, 'saveDir' => $saveDir, 'name' => 'Example download',
+            'status' => 'downloading', 'downloadComplete' => false, 'seeding' => false,
+            'progress' => 0.25, 'bytesDone' => 25, 'bytesTotal' => 100,
+            'speedBps' => 10, 'uploadSpeedBps' => 0, 'etaSec' => 8,
+            'canPause' => true, 'canResume' => false, 'files' => [],
+        ], $changes);
+    }
+
+    public function putTask(string $backendId, array $task): void {
+        $this->tasks[$backendId] = $task;
+    }
+
+    public function forgetTask(string $backendId): void {
+        unset($this->tasks[$backendId]);
+    }
+
+    public function getId(): string {
+        return $this->id;
+    }
+
+    public function testConnection(): array {
+        return ['success' => true];
+    }
+
+    public function submit(array $input, string $saveDir, string $reference): array {
+        $this->lastSubmitted = ['input' => $input, 'saveDir' => $saveDir, 'reference' => $reference];
+        if ($this->duplicateBackendId !== null) {
+            throw new DuplicateDownloadException($this->duplicateBackendId);
+        }
+
+        $backendId = $this->id . '-remote-' . ++$this->nextId;
+        $task = self::taskData($backendId, $this->submitSaveDir ?? $saveDir, [
+            'name' => $input['filename'] !== '' ? $input['filename'] : 'New download',
+        ]);
+        $this->tasks[$backendId] = $task;
+        $this->submissions[$reference] = $task;
+        $this->lastSubmittedBackendId = $backendId;
+        return ['backendId' => $backendId, 'reference' => $reference];
+    }
+
+    public function fetchTasks(array $backendIds): array {
+        $result = [];
+        foreach ($backendIds as $backendId) {
+            if (isset($this->tasks[$backendId])) {
+                $result[$backendId] = $this->tasks[$backendId];
+            }
+        }
+        return $result;
+    }
+
+    public function fetchTask(string $backendId): ?array {
+        $this->fetchCalls[] = $backendId;
+        return $this->tasks[$backendId] ?? null;
+    }
+
+    public function findSubmission(string $reference): ?array {
+        return $this->submissions[$reference] ?? null;
+    }
+
+    public function pause(string $backendId): void {
+        $this->pauseCalls[] = $backendId;
+    }
+
+    public function resume(string $backendId): void {
+        $this->resumeCalls[] = $backendId;
+    }
+
+    public function remove(string $backendId): void {
+        $this->removeCalls[] = $backendId;
+        if (!$this->keepAfterRemove) {
+            unset($this->tasks[$backendId]);
+        }
+    }
+}
+
+class TaskServiceTestStorage extends StorageSyncService {
+    public array $syncCalls = [];
+    public array $deletedSources = [];
+    public array $nextcloudFiles = [];
+    public array $locksDuringSync = [];
+    public ?RuntimeException $syncException = null;
+
+    public function __construct(private TaskServiceTestLockingProvider $locks) {
+    }
+
+    public function sanitizeTargetFolder(?string $targetFolder): string {
+        return trim((string)$targetFolder, '/');
+    }
+
+    public function syncCompletedTask(string $userId, array $task, string $targetSubfolder = ''): array {
+        $this->syncCalls[] = ['userId' => $userId, 'task' => $task, 'targetFolder' => $targetSubfolder];
+        $this->locksDuringSync[] = array_keys($this->locks->held);
+        if ($this->syncException !== null) {
+            throw $this->syncException;
+        }
+        $name = (string)($task['name'] ?? 'example.bin');
+        return ['synced' => true, 'destination' => ($targetSubfolder === '' ? 'Downloads' : $targetSubfolder) . '/' . $name];
+    }
+
+    public function deleteSourceFiles(array $task): void {
+        $this->deletedSources[] = $task;
+    }
+}
+
+class TaskServiceTestLockingProvider implements ILockingProvider {
+    public array $acquiredPaths = [];
+    public array $held = [];
+
+    public function acquireLock(string $path, int $type, ?string $owner = null): void {
+        assert(strlen($path) <= 64);
+        $this->acquiredPaths[] = $path;
+        $this->held[$path] = $type;
+    }
+
+    public function releaseLock(string $path, int $type, ?string $owner = null): void {
+        unset($this->held[$path]);
+    }
+}
+
+class TaskServiceTestJobList implements IJobList {
+    public array $jobs = [];
+
+    public function add($class, $arguments = null, ...$extra): void {
+        $this->jobs[] = ['class' => $class, 'arguments' => $arguments];
+    }
+}
+
+class TaskServiceTestLogger implements LoggerInterface {
+    public function emergency($message, array $context = []): void {}
+    public function alert($message, array $context = []): void {}
+    public function critical($message, array $context = []): void {}
+    public function error($message, array $context = []): void {}
+    public function warning($message, array $context = []): void {}
+    public function notice($message, array $context = []): void {}
+    public function info($message, array $context = []): void {}
+    public function debug($message, array $context = []): void {}
+    public function log($level, $message, array $context = []): void {}
+}

@@ -4,38 +4,45 @@ declare(strict_types=1);
 
 namespace OCA\NdDownloader\Service;
 
+use InvalidArgumentException;
+use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\IDBConnection;
 
 class TaskOwnershipService {
-    private IDBConnection $db;
+    private const FIELDS = ['backend_id', 'task_status', 'import_state', 'import_error', 'import_manifest',
+        'destination', 'snapshot', 'source_manifest', 'retry_count', 'next_attempt', 'synced',
+        'delete_pending', 'delete_files', 'task_name', 'updated_at'];
 
-    public function __construct(IDBConnection $db) {
-        $this->db = $db;
+    public function __construct(private IDBConnection $db) {
     }
 
-    public function recordTask(string $taskId, string $userId, string $targetFolder = ''): void {
+    public function createTask(array $task): void {
         $qb = $this->db->getQueryBuilder();
-        $qb->insert('nddownloader_tasks')
-            ->values([
-                'task_id' => $qb->createNamedParameter($taskId),
-                'user_id' => $qb->createNamedParameter($userId),
-                'target_folder' => $qb->createNamedParameter($targetFolder),
-                'created_at' => $qb->createNamedParameter(time()),
-                'synced' => $qb->createNamedParameter(false, \PDO::PARAM_BOOL),
-            ]);
-        $qb->executeStatement();
+        $values = [];
+        foreach ($task as $key => $value) {
+            $values[$key] = $qb->createNamedParameter($value, $this->parameterType($value));
+        }
+        $qb->insert('nddownloader_tasks')->values($values)->executeStatement();
     }
 
     public function getTask(string $taskId): ?array {
         $qb = $this->db->getQueryBuilder();
-        $qb->select('*')
-            ->from('nddownloader_tasks')
-            ->where($qb->expr()->eq('task_id', $qb->createNamedParameter($taskId)))
-            ->setMaxResults(1);
-
-        $result = $qb->executeQuery();
+        $result = $qb->select('*')->from('nddownloader_tasks')
+            ->where($qb->expr()->eq('task_id', $qb->createNamedParameter($taskId)))->executeQuery();
         $row = $result->fetchAssociative();
-        return $row !== false ? $row : null;
+        $result->closeCursor();
+        return $row === false ? null : $this->normalizeRow($row);
+    }
+
+    public function findByBackend(string $downloader, string $instance, string $backendId): ?array {
+        $qb = $this->db->getQueryBuilder();
+        $result = $qb->select('*')->from('nddownloader_tasks')
+            ->where($qb->expr()->eq('downloader', $qb->createNamedParameter($downloader)))
+            ->andWhere($qb->expr()->eq('backend_instance', $qb->createNamedParameter($instance)))
+            ->andWhere($qb->expr()->eq('backend_id', $qb->createNamedParameter($backendId)))->executeQuery();
+        $row = $result->fetchAssociative();
+        $result->closeCursor();
+        return $row === false ? null : $this->normalizeRow($row);
     }
 
     public function isTaskOwnedBy(string $taskId, string $userId): bool {
@@ -43,35 +50,71 @@ class TaskOwnershipService {
         return $task !== null && $task['user_id'] === $userId;
     }
 
-    /**
-     * @return string[] List of task_id strings owned by the user
-     */
-    public function getUserTaskIds(string $userId): array {
+    public function getUserTasks(string $userId): array {
         $qb = $this->db->getQueryBuilder();
-        $qb->select('task_id')
-            ->from('nddownloader_tasks')
-            ->where($qb->expr()->eq('user_id', $qb->createNamedParameter($userId)));
+        $result = $qb->select('*')->from('nddownloader_tasks')
+            ->where($qb->expr()->eq('user_id', $qb->createNamedParameter($userId)))
+            ->orderBy('created_at', 'DESC')->addOrderBy('id', 'DESC')->executeQuery();
+        $rows = $result->fetchAllAssociative();
+        $result->closeCursor();
+        return array_map($this->normalizeRow(...), $rows);
+    }
 
-        $result = $qb->executeQuery();
-        $taskIds = [];
-        while ($row = $result->fetchAssociative()) {
-            $taskIds[] = (string)$row['task_id'];
+    public function getUserTaskIds(string $userId): array {
+        return array_column($this->getUserTasks($userId), 'task_id');
+    }
+
+    public function getPendingTasks(int $limit = 100): array {
+        $qb = $this->db->getQueryBuilder();
+        $result = $qb->select('*')->from('nddownloader_tasks')
+            ->where($qb->expr()->neq('downloader', $qb->createNamedParameter('legacy')))
+            ->andWhere($qb->expr()->orX(
+                $qb->expr()->neq('import_state', $qb->createNamedParameter('imported')),
+                $qb->expr()->eq('delete_pending', $qb->createNamedParameter(true, IQueryBuilder::PARAM_BOOL))
+            ))
+            ->andWhere($qb->expr()->lte('next_attempt', $qb->createNamedParameter(time(), IQueryBuilder::PARAM_INT)))
+            ->orderBy('updated_at', 'ASC')->addOrderBy('id', 'ASC')->setMaxResults($limit)->executeQuery();
+        $rows = $result->fetchAllAssociative();
+        $result->closeCursor();
+        return array_map($this->normalizeRow(...), $rows);
+    }
+
+    public function updateTask(string $taskId, array $fields): void {
+        $fields['updated_at'] = time();
+        $qb = $this->db->getQueryBuilder();
+        $qb->update('nddownloader_tasks');
+        foreach ($fields as $key => $value) {
+            if (!in_array($key, self::FIELDS, true)) {
+                throw new InvalidArgumentException('Unsupported task field: ' . $key);
+            }
+            $qb->set($key, $qb->createNamedParameter($value, $this->parameterType($value)));
         }
-        return $taskIds;
+        $qb->where($qb->expr()->eq('task_id', $qb->createNamedParameter($taskId)))->executeStatement();
     }
 
     public function markTaskSynced(string $taskId): void {
-        $qb = $this->db->getQueryBuilder();
-        $qb->update('nddownloader_tasks')
-            ->set('synced', $qb->createNamedParameter(true, \PDO::PARAM_BOOL))
-            ->where($qb->expr()->eq('task_id', $qb->createNamedParameter($taskId)));
-        $qb->executeStatement();
+        $this->updateTask($taskId, ['synced' => true, 'import_state' => 'imported']);
     }
 
     public function deleteTask(string $taskId): void {
         $qb = $this->db->getQueryBuilder();
         $qb->delete('nddownloader_tasks')
-            ->where($qb->expr()->eq('task_id', $qb->createNamedParameter($taskId)));
-        $qb->executeStatement();
+            ->where($qb->expr()->eq('task_id', $qb->createNamedParameter($taskId)))->executeStatement();
+    }
+
+    private function normalizeRow(array $row): array {
+        foreach (['synced', 'delete_pending', 'delete_files'] as $field) {
+            $row[$field] = in_array($row[$field] ?? false, [true, 1, '1', 'true', 't'], true);
+        }
+        return $row;
+    }
+
+    private function parameterType(mixed $value): mixed {
+        return match (true) {
+            $value === null => IQueryBuilder::PARAM_NULL,
+            is_bool($value) => IQueryBuilder::PARAM_BOOL,
+            is_int($value) => IQueryBuilder::PARAM_INT,
+            default => IQueryBuilder::PARAM_STR,
+        };
     }
 }

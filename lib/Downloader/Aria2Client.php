@@ -1,0 +1,332 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OCA\NdDownloader\Downloader;
+
+use InvalidArgumentException;
+use RuntimeException;
+
+final class Aria2Client extends AbstractDownloaderClient {
+	public function getId(): string {
+		return 'aria2';
+	}
+
+	public function testConnection(): array {
+		$result = $this->rpc('aria2.getVersion');
+		if (!is_array($result) || empty($result['version'])) {
+			throw new RuntimeException('aria2.getVersion returned no version');
+		}
+		return ['success' => true, 'version' => (string)$result['version']];
+	}
+
+	public function submit(array $input, string $saveDir, string $reference): array {
+		$reference = $this->reference($reference);
+		$gid = $this->gidForReference($reference);
+		$kind = (string)($input['kind'] ?? '');
+		$options = ['dir' => $saveDir, 'gid' => $gid];
+		if (!empty($input['filename'])) {
+			$options['out'] = (string)$input['filename'];
+		}
+
+		if ($kind === 'url') {
+			// Direct URLs must not redirect into private or otherwise unvalidated networks.
+			$options['max-http-redirections'] = '0';
+			$url = $input['url'] ?? null;
+			if (!is_string($url) || $url === '') {
+				throw new InvalidArgumentException('A URL is required');
+			}
+			$uris = [$url];
+			$result = $this->rpc('aria2.addUri', [$uris, $options]);
+		} elseif ($kind === 'magnet') {
+			$magnet = $input['magnet'] ?? null;
+			if (!is_string($magnet)) {
+				throw new InvalidArgumentException('A magnet URI is required');
+			}
+			$metadata = TorrentInput::parseMagnet($magnet);
+			TorrentInput::assertAria2Supported($metadata);
+			$this->assertNotDuplicate((string)$metadata['v1Hash']);
+			$result = $this->rpc('aria2.addUri', [[$magnet], $options]);
+		} elseif ($kind === 'torrent') {
+			$base64 = $input['torrent'] ?? null;
+			if (!is_string($base64)) {
+				throw new InvalidArgumentException('Base64 torrent data is required');
+			}
+			$metadata = TorrentInput::parseTorrentBase64($base64);
+			TorrentInput::assertAria2Supported($metadata);
+			$this->assertNotDuplicate((string)$metadata['v1Hash']);
+			$result = $this->rpc('aria2.addTorrent', [$base64, [], $options]);
+		} else {
+			throw new InvalidArgumentException('Unsupported download kind');
+		}
+
+		if (!is_string($result) || strtolower($result) !== $gid) {
+			throw new RuntimeException('aria2 did not accept the requested task GID');
+		}
+		return ['backendId' => $gid, 'reference' => $reference];
+	}
+
+	public function fetchTasks(array $backendIds): array {
+		$tasks = [];
+		foreach (array_values(array_unique($backendIds)) as $backendId) {
+			if (!is_string($backendId) || !preg_match('/^[a-f0-9]{16}$/iD', $backendId)) {
+				continue;
+			}
+			$task = $this->fetchTask($backendId);
+			if ($task !== null) {
+				$tasks[$backendId] = $task;
+			}
+		}
+		return $tasks;
+	}
+
+	public function fetchTask(string $backendId): ?array {
+		$backendId = $this->id($backendId, '/^[a-f0-9]{16}$/iD');
+		try {
+			$status = $this->rpc('aria2.tellStatus', [$backendId, [
+				'gid', 'status', 'dir', 'totalLength', 'completedLength', 'verifiedLength', 'verifyIntegrityPending',
+				'downloadSpeed', 'uploadSpeed', 'files', 'bittorrent', 'seeder', 'infoHash', 'followedBy', 'errorCode', 'errorMessage',
+			]]);
+		} catch (Aria2RpcException $e) {
+			if ($this->isMissingGidError($e)) {
+				return null;
+			}
+			throw $e;
+		}
+		if (!is_array($status)) {
+			throw new RuntimeException('aria2.tellStatus returned an unexpected value');
+		}
+		return $this->normalizeTask($status);
+	}
+
+	public function findSubmission(string $reference): ?array {
+		return $this->fetchTask($this->gidForReference($this->reference($reference)));
+	}
+
+	public function pause(string $backendId): void {
+		$backendId = $this->id($backendId, '/^[a-f0-9]{16}$/iD');
+		$result = $this->rpc('aria2.pause', [$backendId]);
+		if ($result === null) {
+			throw new RuntimeException('aria2 did not pause the requested task');
+		}
+	}
+
+	public function resume(string $backendId): void {
+		$backendId = $this->id($backendId, '/^[a-f0-9]{16}$/iD');
+		$result = $this->rpc('aria2.unpause', [$backendId]);
+		if ($result === null) {
+			throw new RuntimeException('aria2 did not resume the requested task');
+		}
+	}
+
+	public function remove(string $backendId): void {
+		$backendId = $this->id($backendId, '/^[a-f0-9]{16}$/iD');
+		try {
+			$this->rpc('aria2.remove', [$backendId]);
+		} catch (Aria2RpcException $e) {
+			if (!$this->isMissingGidError($e)) {
+				throw $e;
+			}
+		}
+		try {
+			$this->rpc('aria2.removeDownloadResult', [$backendId]);
+		} catch (Aria2RpcException $e) {
+			if (!$this->isMissingGidError($e)) {
+				throw $e;
+			}
+		}
+	}
+
+	private function gidForReference(string $reference): string {
+		$hex = strtolower(preg_replace('/[^a-f0-9]/i', '', $reference) ?? '');
+		if (strlen($hex) < 16) {
+			throw new InvalidArgumentException('Submission reference must contain at least 16 hexadecimal characters for aria2 GID');
+		}
+		return substr($hex, 0, 16);
+	}
+
+	private function assertNotDuplicate(string $infoHash): void {
+		$keys = ['gid', 'infoHash'];
+		$active = $this->rpc('aria2.tellActive', [$keys]);
+		$this->throwForDuplicate($active, $infoHash);
+
+		$pageSize = 100;
+		foreach (['aria2.tellWaiting', 'aria2.tellStopped'] as $method) {
+			$offset = 0;
+			do {
+				$page = $this->rpc($method, [$offset, $pageSize, $keys]);
+				if (!is_array($page)) {
+					throw new RuntimeException($method . ' returned an unexpected value');
+				}
+				$this->throwForDuplicate($page, $infoHash);
+				$count = count($page);
+				$offset += $count;
+			} while ($count === $pageSize);
+		}
+	}
+
+	private function throwForDuplicate(mixed $tasks, string $infoHash): void {
+		if (!is_array($tasks)) {
+			throw new RuntimeException('aria2 task listing returned an unexpected value');
+		}
+		foreach ($tasks as $task) {
+			if (!is_array($task) || strtolower((string)($task['infoHash'] ?? '')) !== strtolower($infoHash)) {
+				continue;
+			}
+			$backendId = strtolower((string)($task['gid'] ?? ''));
+			if (!preg_match('/^[a-f0-9]{16}$/D', $backendId)) {
+				throw new RuntimeException('aria2 returned a matching torrent without a valid GID');
+			}
+			throw new DuplicateDownloadException($backendId);
+		}
+	}
+
+	private function rpc(string $method, array $params = []): mixed {
+		$endpoint = $this->endpoint();
+		$path = (string)(parse_url($endpoint, PHP_URL_PATH) ?? '');
+		if (preg_match('~/mdxp/?$~i', $path)) {
+			throw new RuntimeException('Native aria2 requires its JSON-RPC endpoint; the legacy /mdxp endpoint is unsupported');
+		}
+		if (!preg_match('~/jsonrpc/?$~i', $path)) {
+			$endpoint .= '/jsonrpc';
+		}
+		$secret = (string)($this->backendConfig()['secret'] ?? '');
+		$rpcParams = $params;
+		if ($secret !== '') {
+			array_unshift($rpcParams, 'token:' . $secret);
+		}
+		$body = json_encode([
+			'jsonrpc' => '2.0',
+			'id' => bin2hex(random_bytes(12)),
+			'method' => $method,
+			'params' => $rpcParams,
+		], JSON_THROW_ON_ERROR);
+		$response = $this->http('POST', $endpoint, [
+			'headers' => ['Content-Type' => 'application/json', 'Accept' => 'application/json'],
+			'body' => $body,
+		]);
+		$data = $this->json($response, 'aria2 JSON-RPC request');
+		if (isset($data['error']) && is_array($data['error'])) {
+			$code = (int)($data['error']['code'] ?? -1);
+			$message = (string)($data['error']['message'] ?? 'Unknown aria2 JSON-RPC error');
+			if (in_array($code, [1, 2], true) && preg_match('/secret|unauthorized|authentication/i', $message)) {
+				throw new RuntimeException('aria2 authentication failed', 0);
+			}
+			if ($code === 1) {
+				throw new Aria2RpcException($code, $message);
+			}
+			throw new RuntimeException('aria2 JSON-RPC error [' . $code . ']: ' . $message, $code);
+		}
+		if (!array_key_exists('result', $data)) {
+			throw new RuntimeException('aria2 JSON-RPC response has neither result nor error');
+		}
+		return $data['result'];
+	}
+
+	private function normalizeTask(array $task): array {
+		$statusRaw = (string)($task['status'] ?? '');
+		$completed = $this->positiveInt($task['completedLength'] ?? 0);
+		$total = $this->positiveInt($task['totalLength'] ?? 0);
+		$seeding = $statusRaw === 'active'
+			&& $this->bool($task['seeder'] ?? $task['bittorrent']['seeder'] ?? false)
+			&& $total > 0
+			&& $completed >= $total;
+		$verificationPending = $this->bool($task['verifyIntegrityPending'] ?? false);
+		$isBitTorrent = isset($task['infoHash']) || isset($task['bittorrent']);
+		$downloadComplete = false;
+		$followedBy = $task['followedBy'] ?? [];
+		if (!is_array($followedBy)) {
+			$followedBy = [];
+		}
+		$followedBy = array_values(array_filter(array_map('strval', $followedBy), static fn (string $gid): bool => preg_match('/^[a-f0-9]{16}$/iD', $gid) === 1));
+
+		if ($verificationPending) {
+			$status = 'checking';
+		} elseif ($statusRaw === 'active' && $isBitTorrent && empty($task['bittorrent']['info']['name']) && $total === 0) {
+			$status = 'metadata';
+		} else {
+			$status = match ($statusRaw) {
+				'active' => $downloadComplete ? 'completed' : 'downloading',
+				'waiting' => 'queued',
+				'paused' => 'paused',
+				'complete' => 'completed',
+				'error' => 'error',
+				'removed' => 'missing',
+				default => 'offline',
+			};
+		}
+
+		$files = [];
+		foreach (($task['files'] ?? []) as $file) {
+			if (!is_array($file)) {
+				continue;
+			}
+			$path = (string)($file['path'] ?? '');
+			$length = $this->positiveInt($file['length'] ?? 0);
+			$done = $this->positiveInt($file['completedLength'] ?? 0);
+			$selected = $this->bool($file['selected'] ?? false);
+			$files[] = [
+				'path' => $path,
+				'relativePath' => $path !== '' && str_starts_with($path, rtrim((string)($task['dir'] ?? ''), '/') . '/')
+					? substr($path, strlen(rtrim((string)($task['dir'] ?? ''), '/') . '/'))
+					: basename($path),
+				'size' => $length,
+				'completed' => $length === 0 || $done >= $length,
+				'selected' => $selected,
+			];
+		}
+		$selectedFiles = array_values(array_filter($files, static fn (array $file): bool => $file['selected']));
+		$allSelectedFilesComplete = $selectedFiles !== [] && count(array_filter($selectedFiles, static fn (array $file): bool => $file['completed'])) === count($selectedFiles);
+		$downloadComplete = ($statusRaw === 'complete' || $seeding) && $allSelectedFilesComplete && !$verificationPending;
+		if ($followedBy !== []) {
+			$downloadComplete = false;
+			$status = 'metadata';
+		} elseif ($downloadComplete && $statusRaw === 'active') {
+			$status = 'completed';
+		}
+		$infoHash = strtolower((string)($task['infoHash'] ?? ''));
+		if ($infoHash !== '' && !preg_match('/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/D', $infoHash)) {
+			$infoHash = '';
+		}
+		$speed = $this->positiveInt($task['downloadSpeed'] ?? 0);
+		$uploadSpeed = $this->positiveInt($task['uploadSpeed'] ?? 0);
+		return [
+			'backendId' => (string)($task['gid'] ?? ''),
+			'name' => (string)($task['bittorrent']['info']['name'] ?? ($files[0]['relativePath'] ?? basename((string)($files[0]['path'] ?? 'download')))),
+			'status' => $status,
+			'downloadComplete' => $downloadComplete,
+			'seeding' => $seeding,
+			'progress' => $total > 0 ? min(1.0, $completed / $total) : ($downloadComplete ? 1.0 : 0.0),
+			'bytesTotal' => $total,
+			'bytesDone' => $completed,
+			'verifiedLength' => $this->positiveInt($task['verifiedLength'] ?? 0),
+			'verifyIntegrityPending' => $verificationPending,
+			'speedBps' => $speed,
+			'uploadSpeedBps' => $uploadSpeed,
+			'etaSec' => $speed > 0 && $total > $completed ? (int)ceil(($total - $completed) / $speed) : null,
+			'saveDir' => (string)($task['dir'] ?? ''),
+			'files' => $files,
+			'rawStatus' => $statusRaw,
+			'followedBy' => $followedBy,
+			'infoHash' => $infoHash !== '' ? $infoHash : null,
+			'canPause' => $statusRaw === 'active' || $statusRaw === 'waiting',
+			'canResume' => $statusRaw === 'paused',
+			'error' => $statusRaw === 'error' ? (string)($task['errorMessage'] ?? '') : null,
+		];
+	}
+
+	private function isMissingGidError(Aria2RpcException $exception): bool {
+		return $exception->getRpcCode() === 1
+			&& preg_match('/\bGID(?:#|\s)[a-f0-9]{16}\b.*\bnot found\b/i', $exception->getMessage()) === 1;
+	}
+}
+
+final class Aria2RpcException extends RuntimeException {
+	public function __construct(private int $rpcCode, string $message) {
+		parent::__construct($message, $rpcCode);
+	}
+
+	public function getRpcCode(): int {
+		return $this->rpcCode;
+	}
+}

@@ -6,10 +6,12 @@ namespace OCA\NdDownloader\Tests\Unit;
 
 use InvalidArgumentException;
 use OCA\NdDownloader\Service\StorageSyncService;
-use OCA\NdDownloader\Service\TaskOwnershipService;
+use OCA\NdDownloader\Service\DownloaderConfig;
+use OCA\NdDownloader\Tests\Support\InMemoryConfig;
+use OCA\NdDownloader\Tests\Support\InMemoryCrypto;
+use OCA\NdDownloader\Tests\Support\InMemoryTaskOwnershipService;
+use OCA\NdDownloader\Tests\Support\TestLogger;
 use OCP\Files\IRootFolder;
-use OCP\IConfig;
-use Psr\Log\LoggerInterface;
 
 class StorageSyncServiceTest {
     private function createService(): StorageSyncService {
@@ -19,28 +21,9 @@ class StorageSyncServiceTest {
             }
         };
 
-        $logger = new class implements LoggerInterface {
-            public function emergency($m, array $c = []): void {}
-            public function alert($m, array $c = []): void {}
-            public function critical($m, array $c = []): void {}
-            public function error($m, array $c = []): void {}
-            public function warning($m, array $c = []): void {}
-            public function notice($m, array $c = []): void {}
-            public function info($m, array $c = []): void {}
-            public function debug($m, array $c = []): void {}
-            public function log($l, $m, array $c = []): void {}
-        };
-
-        $config = new class implements IConfig {
-            public function getAppValue(string $app, string $key, $default = null) { return $default; }
-            public function setAppValue(string $app, string $key, $value) {}
-            public function deleteAppValue(string $app, string $key) {}
-            public function getSystemValue(string $key, $default = null) { return $default; }
-        };
-
-        $taskOwnership = new class extends TaskOwnershipService {
-            public function __construct() {}
-        };
+        $logger = new TestLogger();
+        $config = new DownloaderConfig(new InMemoryConfig(), new InMemoryCrypto());
+        $taskOwnership = new InMemoryTaskOwnershipService();
 
         return new StorageSyncService($rootFolder, $logger, $config, $taskOwnership);
     }
@@ -50,8 +33,8 @@ class StorageSyncServiceTest {
         assert($service->sanitizeTargetFolder('Downloads') === 'Downloads');
         assert($service->sanitizeTargetFolder('Movies/Action') === 'Movies/Action');
         assert($service->sanitizeTargetFolder('documents/work/2026') === 'documents/work/2026');
-        assert($service->sanitizeTargetFolder('') === 'Downloads');
-        assert($service->sanitizeTargetFolder(null) === 'Downloads');
+        assert($service->sanitizeTargetFolder('') === '');
+        assert($service->sanitizeTargetFolder(null) === '');
     }
 
     public function testRejectsPathTraversalInTargetFolder(): void {

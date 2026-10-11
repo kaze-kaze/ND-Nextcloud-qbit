@@ -1,0 +1,447 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OCA\NdDownloader\Service;
+
+use InvalidArgumentException;
+use OCA\NdDownloader\BackgroundJob\ImportTaskJob;
+use OCA\NdDownloader\Downloader\DownloaderInterface;
+use OCA\NdDownloader\Downloader\DuplicateDownloadException;
+use OCP\BackgroundJob\IJobList;
+use OCP\Files\Folder;
+use OCP\Files\IRootFolder;
+use OCP\Lock\ILockingProvider;
+use Psr\Log\LoggerInterface;
+
+class TaskService {
+    public function __construct(
+        private DownloaderRegistry $downloaders,
+        private DownloaderConfig $config,
+        private TaskOwnershipService $tasks,
+        private StorageSyncService $storage,
+        private TaskInputService $inputs,
+        private IRootFolder $rootFolder,
+        private ILockingProvider $locks,
+        private IJobList $jobs,
+        private LoggerInterface $logger
+    ) {
+    }
+
+    public function create(string $userId, array $input, ?string $downloader = null, string $targetFolder = ''): array {
+        $downloader = $downloader ?: $this->config->getDefaultDownloader();
+        $client = $this->downloaders->get($downloader);
+        $prepared = $this->inputs->prepare($input, $downloader);
+        $targetFolder = $this->storage->sanitizeTargetFolder($targetFolder);
+        $this->validateDestination($userId, $targetFolder);
+        return $this->locked('submission', function () use ($userId, $prepared, $downloader, $client, $targetFolder): array {
+            $settings = $this->config->getBackend($downloader);
+            $max = (int)$this->config->getPolicy('maxActiveTasksPerUser', 5);
+            if ($max > 0) {
+                $active = array_filter($this->list($userId), static fn (array $task): bool =>
+                    $task['status'] !== 'legacy' && !$task['downloadComplete']
+                    && !in_array($task['status'], ['error', 'missing'], true));
+                if (count($active) >= $max) {
+                    throw new TaskException('Active download limit reached (' . $max . ')', 429);
+                }
+            }
+            $id = bin2hex(random_bytes(16));
+            $reference = bin2hex(random_bytes(16));
+            $sourceDir = $settings['downloadDir'] . '/nddownloader/' . substr(hash('sha256', $userId), 0, 20) . '/' . $id;
+            $record = [
+                'task_id' => $id, 'user_id' => $userId, 'target_folder' => $targetFolder,
+                'created_at' => time(), 'updated_at' => time(), 'synced' => false,
+                'downloader' => $downloader, 'backend_id' => null, 'backend_instance' => $settings['instanceId'],
+                'source_dir' => $sourceDir, 'submission_ref' => $reference,
+                'task_name' => $prepared['filename'] !== '' ? $prepared['filename'] : 'New download',
+                'task_status' => 'submitting', 'import_state' => 'pending', 'import_error' => '',
+                'retry_count' => 0, 'next_attempt' => 0, 'delete_pending' => false, 'delete_files' => false,
+            ];
+            // Record intent before contacting a daemon so ambiguous network failures are recoverable.
+            $this->tasks->createTask($record);
+            try {
+                $submission = $client->submit($prepared, $sourceDir, $reference);
+                if (!empty($submission['backendId'])) {
+                    $remote = $client->fetchTask((string)$submission['backendId']);
+                    if ($remote !== null) {
+                        if (!$this->usesAssignedDirectory($record, $remote)) {
+                            throw new TaskException('Downloader task does not use the assigned directory');
+                        }
+                        $this->bindBackend($record, (string)$submission['backendId']);
+                        $record['backend_id'] = (string)$submission['backendId'];
+                    }
+                }
+            } catch (DuplicateDownloadException $e) {
+                $this->tasks->deleteTask($id);
+                $existing = $this->tasks->findByBackend($downloader, $settings['instanceId'], $e->getBackendId());
+                if ($existing && $existing['user_id'] === $userId && !$existing['delete_pending']) {
+                    return $this->get($userId, $existing['task_id']);
+                }
+                throw new TaskException('This torrent is already managed by the downloader; it cannot be assigned to this user');
+            } catch (InvalidArgumentException $e) {
+                $this->tasks->deleteTask($id);
+                throw $e;
+            } catch (\Throwable $e) {
+                $this->logger->warning('Downloader submission could not be confirmed', ['app' => 'nddownloader', 'task' => $id]);
+                $this->tasks->updateTask($id, ['import_error' => 'Submission not confirmed; checking the downloader before retrying']);
+            }
+            $this->jobs->add(ImportTaskJob::class, ['taskId' => $id]);
+            return $this->get($userId, $id);
+        });
+    }
+
+    public function list(string $userId): array {
+        $records = $this->tasks->getUserTasks($userId);
+        $groups = [];
+        foreach ($records as $record) {
+            if ($record['downloader'] !== 'legacy') {
+                $key = $record['downloader'] . ':' . $record['backend_instance'];
+                $groups[$key][] = $record;
+            }
+        }
+        $remote = [];
+        $unavailable = [];
+        foreach ($groups as $key => $group) {
+            try {
+                $client = $this->clientFor($group[0]);
+                $ids = array_values(array_filter(array_column($group, 'backend_id')));
+                $remote[$key] = $ids === [] ? [] : $client->fetchTasks($ids);
+            } catch (\Throwable $e) {
+                $unavailable[$key] = true;
+            }
+        }
+        $result = [];
+        foreach ($records as $record) {
+            $key = $record['downloader'] . ':' . $record['backend_instance'];
+            $data = $remote[$key][$record['backend_id'] ?? ''] ?? null;
+            if ($data !== null && !$this->usesAssignedDirectory($record, $data)) {
+                $data = null;
+                $unavailable[$key . ':' . $record['task_id']] = true;
+            }
+            $result[] = $this->present($record, $data, !isset($unavailable[$key]) && !isset($unavailable[$key . ':' . $record['task_id']]));
+        }
+        return $result;
+    }
+
+    public function get(string $userId, string $id): array {
+        $record = $this->owned($userId, $id);
+        if ($record['downloader'] === 'legacy') {
+            return $this->present($record, null);
+        }
+        try {
+            $client = $this->clientFor($record);
+            $data = $record['backend_id'] ? $client->fetchTask($record['backend_id']) : $client->findSubmission($record['submission_ref']);
+            if ($data !== null && !$this->usesAssignedDirectory($record, $data)) {
+                return $this->present($record, null, false);
+            }
+            return $this->present($record, $data);
+        } catch (\Throwable $e) {
+            return $this->present($record, null, false);
+        }
+    }
+
+    public function control(string $userId, string $id, string $action): array {
+        return $this->locked('task:' . $id, function () use ($userId, $id, $action): array {
+            $record = $this->owned($userId, $id);
+            if ($record['delete_pending']) {
+                throw new TaskException('Task removal is in progress');
+            }
+            $data = $this->refresh($record);
+            if (!$data) {
+                throw new TaskException('Task is not available in the downloader');
+            }
+            $client = $this->clientFor($record);
+            if ($action === 'pause') {
+                $client->pause($record['backend_id']);
+            } elseif ($action === 'resume') {
+                $client->resume($record['backend_id']);
+            } else {
+                throw new InvalidArgumentException('Unsupported task action');
+            }
+            return $this->get($userId, $id);
+        });
+    }
+
+    public function queueImport(string $userId, string $id): array {
+        return $this->locked('task:' . $id, function () use ($userId, $id): array {
+            $record = $this->owned($userId, $id);
+            if ($record['delete_pending'] || $record['downloader'] === 'legacy') {
+                throw new TaskException('This task cannot be imported');
+            }
+            if ($record['import_state'] !== 'imported') {
+                $data = $this->refresh($record);
+                if (!$data || empty($data['downloadComplete'])) {
+                    throw new TaskException('Download is not complete or is still being checked or moved');
+                }
+                $this->tasks->updateTask($id, ['import_state' => 'pending', 'import_error' => '', 'retry_count' => 0, 'next_attempt' => 0]);
+                $this->jobs->add(ImportTaskJob::class, ['taskId' => $id]);
+            }
+            return $this->get($userId, $id);
+        });
+    }
+
+    public function remove(string $userId, string $id, bool $deleteFiles): bool {
+        return $this->locked('task:' . $id, function () use ($userId, $id, $deleteFiles): bool {
+            $record = $this->owned($userId, $id);
+            if ($record['downloader'] === 'legacy') {
+                if ($deleteFiles) {
+                    throw new TaskException('Legacy records can only be removed without deleting files');
+                }
+                $this->tasks->deleteTask($id);
+                return true;
+            }
+            // Preserve a file manifest before removing the remote record.
+            $data = $this->refresh($record);
+            if (!$record['backend_id'] && time() - (int)$record['created_at'] < 180) {
+                throw new TaskException('Submission is still being reconciled; try again shortly');
+            }
+            if ($deleteFiles && empty($data['files']) && empty($record['source_manifest'])) {
+                throw new TaskException('Cannot delete source files without a verified file manifest');
+            }
+            $this->tasks->updateTask($id, ['delete_pending' => true, 'delete_files' => $deleteFiles]);
+            $record = $this->tasks->getTask($id);
+            $this->finishRemoval($record);
+            return $this->tasks->getTask($id) === null;
+        });
+    }
+
+    public function poll(): void {
+        foreach ($this->tasks->getPendingTasks() as $record) {
+            $this->jobs->add(ImportTaskJob::class, ['taskId' => $record['task_id']]);
+        }
+    }
+
+    public function process(string $id): void {
+        try {
+            $this->locked('task:' . $id, function () use ($id): void {
+                $record = $this->tasks->getTask($id);
+                if (!$record || $record['downloader'] === 'legacy' || (int)$record['next_attempt'] > time()) {
+                    return;
+                }
+                if ($record['delete_pending']) {
+                    $this->finishRemoval($record);
+                    return;
+                }
+                if ($record['import_state'] === 'imported') {
+                    return;
+                }
+                try {
+                    $data = $this->refresh($record);
+                    if (!$data || empty($data['downloadComplete'])) {
+                        $this->tasks->updateTask($id, ['next_attempt' => time() + 60]);
+                        return;
+                    }
+                    $this->tasks->updateTask($id, ['import_state' => 'importing', 'import_error' => '']);
+                    $task = array_replace($data, [
+                        'id' => $id, 'downloader' => $record['downloader'], 'sourceDir' => $record['source_dir'],
+                        'backendInstance' => $record['backend_instance'],
+                    ]);
+                    $result = $this->locked('destination:' . $record['user_id'] . ':' . ($record['target_folder'] ?? ''),
+                        fn (): array => $this->storage->syncCompletedTask($record['user_id'], $task, $record['target_folder'] ?? ''));
+                    if (empty($result['synced'])) {
+                        throw new \RuntimeException($result['message'] ?? 'Import failed');
+                    }
+                    $this->tasks->updateTask($id, ['import_state' => 'imported', 'synced' => true,
+                        'destination' => $result['destination'] ?? '', 'import_error' => '', 'retry_count' => 0, 'next_attempt' => 0]);
+                } catch (\Throwable $e) {
+                    $attempts = (int)$record['retry_count'] + 1;
+                    $this->tasks->updateTask($id, ['import_state' => 'failed', 'import_error' => $this->safeError($e),
+                        'retry_count' => $attempts, 'next_attempt' => time() + min(3600, 60 * (2 ** min($attempts, 6)))]);
+                    $this->logger->warning('Download import will be retried', ['app' => 'nddownloader', 'task' => $id, 'attempt' => $attempts]);
+                }
+            });
+        } catch (\OCP\Lock\LockedException $e) {
+            // A concurrent request/job owns this task. The timed poll will enqueue it again.
+        }
+    }
+
+    private function finishRemoval(array $record): void {
+        $client = $this->clientFor($record);
+        if ($record['backend_id']) {
+            $current = $client->fetchTask($record['backend_id']);
+            if ($current !== null) {
+                if (!$this->usesAssignedDirectory($record, $current)) {
+                    throw new TaskException('Downloader task no longer uses its assigned directory');
+                }
+                $client->remove($record['backend_id']);
+                if ($client->fetchTask($record['backend_id']) !== null) {
+                    $this->tasks->updateTask($record['task_id'], ['next_attempt' => time() + 30]);
+                    $this->jobs->add(ImportTaskJob::class, ['taskId' => $record['task_id']]);
+                    return;
+                }
+            }
+        }
+        if ($record['delete_files']) {
+            $files = json_decode($record['source_manifest'] ?? '[]', true, 512, JSON_THROW_ON_ERROR);
+            $this->storage->deleteSourceFiles([
+                'id' => $record['task_id'], 'downloader' => $record['downloader'],
+                'sourceDir' => $record['source_dir'], 'backendInstance' => $record['backend_instance'], 'files' => $files,
+            ]);
+        }
+        $this->tasks->deleteTask($record['task_id']);
+    }
+
+    private function refresh(array &$record): ?array {
+        $client = $this->clientFor($record);
+        $data = $record['backend_id'] ? $client->fetchTask($record['backend_id']) : $client->findSubmission($record['submission_ref']);
+        if (!$data) {
+            $status = $record['backend_id'] ? 'missing' : (time() - (int)$record['created_at'] < 180 ? 'submitting' : 'error');
+            $this->tasks->updateTask($record['task_id'], ['task_status' => $status]);
+            return null;
+        }
+        if (!$this->usesAssignedDirectory($record, $data)) {
+            throw new TaskException('Downloader task no longer uses its assigned directory');
+        }
+        // aria2 metadata downloads can spawn a new GID for the actual payload.
+        $visited = [];
+        for ($depth = 0; !empty($data['followedBy']); $depth++) {
+            if ($depth >= 8 || count($data['followedBy']) !== 1) {
+                throw new TaskException('Unsupported multi-task download; add a single file or torrent');
+            }
+            $child = (string)$data['followedBy'][0];
+            if (isset($visited[$child])) {
+                throw new TaskException('Invalid downloader task chain');
+            }
+            $visited[$child] = true;
+            $data = $client->fetchTask($child);
+            if (!$data) {
+                return null;
+            }
+            if (!$this->usesAssignedDirectory($record, $data)) {
+                throw new TaskException('Downloader task no longer uses its assigned directory');
+            }
+        }
+        $backendId = (string)$data['backendId'];
+        if (!$this->usesAssignedDirectory($record, $data)) {
+            throw new TaskException('Downloader task no longer uses its assigned directory');
+        }
+        if ($backendId !== $record['backend_id']) {
+            $this->bindBackend($record, $backendId);
+            $record['backend_id'] = $backendId;
+        }
+        $snapshot = $data;
+        unset($snapshot['files'], $snapshot['saveDir'], $snapshot['infoHash']);
+        $fields = ['snapshot' => json_encode($snapshot, JSON_THROW_ON_ERROR), 'task_status' => $data['status'],
+            'task_name' => $data['name'] ?? $record['task_name']];
+        if (!empty($data['files'])) {
+            $fields['source_manifest'] = json_encode($data['files'], JSON_THROW_ON_ERROR);
+        }
+        $this->tasks->updateTask($record['task_id'], $fields);
+        $record = array_replace($record, $fields);
+        return $data;
+    }
+
+    private function bindBackend(array $record, string $backendId): void {
+        $owner = $this->tasks->findByBackend($record['downloader'], $record['backend_instance'], $backendId);
+        if ($owner && $owner['task_id'] !== $record['task_id']) {
+            throw new TaskException('Downloader task is already assigned');
+        }
+        $this->tasks->updateTask($record['task_id'], ['backend_id' => $backendId]);
+    }
+
+    private function usesAssignedDirectory(array $record, array $task): bool {
+        return isset($task['saveDir']) && is_string($task['saveDir'])
+            && rtrim($task['saveDir'], '/') === rtrim($record['source_dir'], '/');
+    }
+
+    private function clientFor(array $record): DownloaderInterface {
+        if ($record['downloader'] === 'legacy') {
+            throw new TaskException('Legacy ND tasks must be managed in the original download service');
+        }
+        $settings = $this->config->getBackend($record['downloader']);
+        if ($settings['instanceId'] !== $record['backend_instance']) {
+            throw new TaskException('Downloader connection changed; this task belongs to the previous instance');
+        }
+        return $this->downloaders->get($record['downloader']);
+    }
+
+    private function owned(string $userId, string $id): array {
+        $record = $this->tasks->getTask($id);
+        if (!$record || $record['user_id'] !== $userId) {
+            throw new TaskException('Task not found', 404);
+        }
+        return $record;
+    }
+
+    private function present(array $record, ?array $data, bool $available = true): array {
+        $cached = json_decode($record['snapshot'] ?? '{}', true) ?: [];
+        $state = $data ?? $cached;
+        $status = $state['status'] ?? $record['task_status'];
+        if ($record['downloader'] === 'legacy') {
+            $status = 'legacy';
+        } elseif (!$available) {
+            $status = 'offline';
+        } elseif ($data === null) {
+            $status = $record['backend_id'] ? 'missing' : $record['task_status'];
+        }
+        $complete = (bool)($state['downloadComplete'] ?? $record['synced']);
+        if (!empty($state['followedBy'])) {
+            $status = 'metadata';
+            $complete = false;
+        }
+        $busy = $record['delete_pending'] || $record['import_state'] === 'importing';
+        return [
+            'id' => $record['task_id'], 'downloader' => $record['downloader'], 'backendId' => $record['backend_id'],
+            'name' => $state['name'] ?? $record['task_name'] ?? $record['task_id'], 'status' => $status,
+            'downloadComplete' => $complete, 'seeding' => $available && (bool)($state['seeding'] ?? false),
+            'importState' => $record['synced'] ? 'imported' : $record['import_state'],
+            'importError' => $record['import_error'] ?? '', 'targetFolder' => $record['target_folder'] ?? '',
+            'destination' => $record['destination'] ?? '',
+            'progress' => max(0.0, min(1.0, (float)($state['progress'] ?? 0))),
+            'bytesDone' => (int)($state['bytesDone'] ?? 0), 'bytesTotal' => (int)($state['bytesTotal'] ?? 0),
+            'speedBps' => $available ? (int)($state['speedBps'] ?? 0) : 0,
+            'uploadSpeedBps' => $available ? (int)($state['uploadSpeedBps'] ?? 0) : 0,
+            'etaSec' => $available ? (int)($state['etaSec'] ?? -1) : -1,
+            'error' => $status === 'offline' ? 'Downloader unavailable, disabled or connection changed'
+                : ($status === 'missing' ? 'Task no longer exists in the downloader' : ($state['error'] ?? '')),
+            'backendAvailable' => $available && $record['downloader'] !== 'legacy',
+            'canPause' => !$busy && $data !== null && $available && (bool)($data['canPause'] ?? false),
+            'canResume' => !$busy && $data !== null && $available && (bool)($data['canResume'] ?? false),
+            'canSync' => !$busy && $data !== null && $available && $complete && !$record['synced'],
+            'deletePending' => (bool)$record['delete_pending'],
+        ];
+    }
+
+    private function validateDestination(string $userId, string $path): void {
+        $folder = $this->rootFolder->getUserFolder($userId);
+        if ($path === '') {
+            return;
+        }
+        foreach (explode('/', $path) as $segment) {
+            if (!$folder->nodeExists($segment)) {
+                return;
+            }
+            $node = $folder->get($segment);
+            if (!$node instanceof Folder) {
+                throw new InvalidArgumentException('Destination path is not a folder');
+            }
+            $folder = $node;
+        }
+    }
+
+    private function locked(string $key, callable $callback): mixed {
+        $path = hash('sha256', 'nddownloader/' . $key);
+        $this->locks->acquireLock($path, ILockingProvider::LOCK_EXCLUSIVE);
+        try {
+            return $callback();
+        } finally {
+            $this->locks->releaseLock($path, ILockingProvider::LOCK_EXCLUSIVE);
+        }
+    }
+
+    private function safeError(\Throwable $error): string {
+        $message = $error->getMessage();
+        foreach (DownloaderConfig::IDS as $id) {
+            try {
+                $backend = $this->config->getBackend($id);
+                foreach (['secret', 'password'] as $field) {
+                    if ($backend[$field] !== '') {
+                        $message = str_replace($backend[$field], '[redacted]', $message);
+                    }
+                }
+            } catch (\Throwable) {
+            }
+        }
+        return substr($message, 0, 1000);
+    }
+}

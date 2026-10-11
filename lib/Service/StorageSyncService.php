@@ -5,39 +5,30 @@ declare(strict_types=1);
 namespace OCA\NdDownloader\Service;
 
 use InvalidArgumentException;
+use OCP\Files\File;
 use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
-use OCP\IConfig;
+use OCP\Files\Node;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
+use Throwable;
 
 class StorageSyncService {
-    private IRootFolder $rootFolder;
-    private LoggerInterface $logger;
-    private IConfig $config;
-    private TaskOwnershipService $taskOwnershipService;
+    private DownloadPathMapper $pathMapper;
 
     public function __construct(
-        IRootFolder $rootFolder,
-        LoggerInterface $logger,
-        IConfig $config,
-        TaskOwnershipService $taskOwnershipService
+        private IRootFolder $rootFolder,
+        private LoggerInterface $logger,
+        private DownloaderConfig $config,
+        private TaskOwnershipService $tasks
     ) {
-        $this->rootFolder = $rootFolder;
-        $this->logger = $logger;
-        $this->config = $config;
-        $this->taskOwnershipService = $taskOwnershipService;
+        $this->pathMapper = new DownloadPathMapper();
     }
 
-    /**
-     * Sanitizes a user-supplied target folder path to prevent path traversal.
-     * Enforces strict segment tokenization and rejects '..' or null bytes.
-     */
     public function sanitizeTargetFolder(?string $targetFolder): string {
         if ($targetFolder === null || trim($targetFolder) === '') {
-            return 'Downloads';
+            return '';
         }
-
         if (str_contains($targetFolder, "\0")) {
             throw new InvalidArgumentException('Invalid path: null byte detected');
         }
@@ -45,30 +36,26 @@ class StorageSyncService {
         $normalized = str_replace('\\', '/', $targetFolder);
         $segments = explode('/', trim($normalized, '/'));
         $cleanSegments = [];
-
         foreach ($segments as $segment) {
             $segment = trim($segment);
             if ($segment === '' || $segment === '.') {
                 continue;
             }
-            if ($segment === '..' || str_contains($segment, "\0")) {
+            if ($segment === '..') {
                 throw new InvalidArgumentException('Invalid path: path traversal detected');
             }
-            if (preg_match('/[\/\\\\\x00-\x1F\x7F]/', $segment)) {
+            if (preg_match('~[/\\\\\x00-\x1F\x7F]~', $segment)) {
                 throw new InvalidArgumentException('Invalid characters in target path segment');
             }
             $cleanSegments[] = $segment;
         }
 
-        return !empty($cleanSegments) ? implode('/', $cleanSegments) : 'Downloads';
+        return implode('/', $cleanSegments);
     }
 
-    /**
-     * Sanitizes a base filename, removing control characters and path delimiters.
-     */
     public function sanitizeFileName(string $filename): string {
         $clean = basename(str_replace('\\', '/', $filename));
-        $clean = preg_replace('/[\/\\\\\x00-\x1F\x7F]/', '', $clean);
+        $clean = preg_replace('~[/\\\\\x00-\x1F\x7F]~', '', $clean);
         $clean = trim((string)$clean);
         if ($clean === '' || $clean === '.' || $clean === '..') {
             return 'download_' . time();
@@ -77,327 +64,981 @@ class StorageSyncService {
     }
 
     /**
-     * Maps ND Downloader container download paths to local mount points if needed.
-     */
-    public function mapPath(string $path): string {
-        if (file_exists($path)) {
-            return $path;
-        }
-
-        $baseNdSaveDir = rtrim((string)$this->config->getAppValue('nddownloader', 'nddownloader_save_dir', '/downloads'), '/');
-        if ($baseNdSaveDir === '') {
-            $baseNdSaveDir = '/downloads';
-        }
-
-        if (str_starts_with($path, $baseNdSaveDir)) {
-            $rel = substr($path, strlen($baseNdSaveDir));
-            $fallback = '/downloads/' . ltrim($rel, '/');
-            if (file_exists($fallback)) {
-                return $fallback;
-            }
-        }
-
-        return $path;
-    }
-
-    /**
-     * Translates paths reported by the ND Downloader container into canonical local paths,
-     * verifying that the canonical realpath is within the allowed download root mount.
-     */
-    public function resolveLocalPath(?string $path): ?string {
-        if (empty($path)) {
-            return null;
-        }
-
-        $candidate = $this->mapPath($path);
-        if (!file_exists($candidate)) {
-            return null;
-        }
-
-        $realPath = realpath($candidate);
-        if ($realPath === false) {
-            return null;
-        }
-
-        $baseNdSaveDir = rtrim((string)$this->config->getAppValue('nddownloader', 'nddownloader_save_dir', '/downloads'), '/');
-        if ($baseNdSaveDir === '') {
-            $baseNdSaveDir = '/downloads';
-        }
-
-        $allowedRoots = [];
-        $realNdDir = realpath($baseNdSaveDir);
-        if ($realNdDir !== false) {
-            $allowedRoots[] = $realNdDir;
-        }
-        $realDownloads = realpath('/downloads');
-        if ($realDownloads !== false) {
-            $allowedRoots[] = $realDownloads;
-        }
-
-        $isInsideAllowed = false;
-        foreach ($allowedRoots as $allowedRoot) {
-            if (str_starts_with($realPath, $allowedRoot . DIRECTORY_SEPARATOR) || $realPath === $allowedRoot) {
-                $isInsideAllowed = true;
-                break;
-            }
-        }
-
-        if (!$isInsideAllowed) {
-            $this->logger->warning('Rejected file outside ND Downloader download root: ' . $realPath, [
-                'app' => 'nddownloader',
-                'path' => $path,
-            ]);
-            return null;
-        }
-
-        return $realPath;
-    }
-
-    /**
-     * Syncs a completed ND Downloader download into the user's Nextcloud storage
-     * strictly through Nextcloud's Virtual Filesystem APIs (IRootFolder / IUserFolder).
-     * Works seamlessly across local disk, Amazon S3, MinIO, and external storage.
-     *
-     * @param string $userId Nextcloud user UID
-     * @param array $task Task dictionary reported by ND Downloader
-     * @param string $targetSubfolder Relative subfolder in user storage (e.g. 'Downloads')
-     * @return array Result information
+     * Imports only the completed, selected files listed by the backend task.
+     * Source files remain in the downloader directory for seeding and retries.
      */
     public function syncCompletedTask(string $userId, array $task, string $targetSubfolder = ''): array {
-        $taskName = $task['name'] ?? 'download';
-        $finalPath = $task['finalPath'] ?? null;
-
-        $ndPath = $finalPath;
-        if (empty($ndPath)) {
-            $saveDir = $task['saveDir'] ?? '/downloads';
-            $ndPath = rtrim($saveDir, '/') . '/' . $taskName;
-        }
-
-        $resolvedPath = $this->resolveLocalPath($ndPath);
-
-        if ($resolvedPath === null && !empty($task['files']) && is_array($task['files'])) {
-            foreach ($task['files'] as $f) {
-                $fPath = is_array($f) ? ($f['path'] ?? null) : null;
-                if (!empty($fPath)) {
-                    $resolvedCandidate = $this->resolveLocalPath($fPath);
-                    if ($resolvedCandidate !== null) {
-                        $resolvedPath = $resolvedCandidate;
-                        $ndPath = $fPath;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if ($resolvedPath === null || !file_exists($resolvedPath)) {
-            $effectiveNdPath = (string)($ndPath ?: $taskName);
-            $mappedPath = $this->mapPath($effectiveNdPath);
-            $message = "Completed file not found. ND Downloader path: {$effectiveNdPath}, mapped path: {$mappedPath}";
-            $this->logger->warning($message, [
-                'app' => 'nddownloader',
-                'user' => $userId,
-                'task' => $task['id'] ?? $task['taskId'] ?? 'unknown',
-            ]);
-            return [
-                'synced' => false,
-                'message' => $message,
-            ];
-        }
+        $taskId = is_string($task['id'] ?? null) ? $task['id'] : '';
+        $manifest = null;
+        $activeFileId = null;
 
         try {
+            if (($task['downloadComplete'] ?? false) !== true) {
+                throw new RuntimeException('The download is not complete');
+            }
+
+            $targetFolder = $this->sanitizeTargetFolder($targetSubfolder);
+            $context = $this->getTaskContext($userId, $task);
+            $inputFiles = $this->getSelectedFiles($task, $context);
+            $taskMeta = $context['taskMeta'];
+            $storedManifest = $this->decodeManifest($taskMeta['import_manifest'] ?? null);
+
+            if ($storedManifest === null) {
+                $manifest = $this->createManifest($userId, $task, $context, $inputFiles, $targetFolder);
+                $this->persistManifest($taskId, $manifest);
+            } else {
+                $manifest = $storedManifest;
+                $this->assertManifestMatches($manifest, $context, $inputFiles, $targetFolder);
+                $this->refreshManifestSources($manifest, $inputFiles);
+            }
+
             $userFolder = $this->rootFolder->getUserFolder($userId);
-            $cleanTarget = $this->sanitizeTargetFolder($targetSubfolder);
-
-            // Traverse and ensure target folders inside user virtual filesystem
-            $destFolder = $userFolder;
-            if ($cleanTarget !== '') {
-                $segments = explode('/', $cleanTarget);
-                foreach ($segments as $seg) {
-                    if (!$destFolder->nodeExists($seg)) {
-                        $destFolder = $destFolder->newFolder($seg);
-                    } else {
-                        $node = $destFolder->get($seg);
-                        if (!($node instanceof Folder)) {
-                            throw new RuntimeException("Target path component '{$seg}' is not a folder");
-                        }
-                        $destFolder = $node;
-                    }
-                }
+            foreach (array_keys($manifest['files']) as $fileId) {
+                $activeFileId = $fileId;
+                $this->importOneFile($userFolder, $taskId, $manifest, $fileId);
             }
 
-            $fileName = $this->sanitizeFileName(basename($resolvedPath));
+            $destination = $this->manifestDestination($manifest);
+            $this->tasks->updateTask($taskId, ['destination' => $destination]);
 
-            // Collision-safe naming within the target virtual folder
-            $destName = $fileName;
-            $counter = 1;
-            while ($destFolder->nodeExists($destName)) {
-                $info = pathinfo($fileName);
-                $ext = isset($info['extension']) && $info['extension'] !== '' ? '.' . $info['extension'] : '';
-                $destName = $info['filename'] . " ($counter)" . $ext;
-                $counter++;
-            }
-
-            if (is_file($resolvedPath)) {
-                set_time_limit(0);
-                $stream = fopen($resolvedPath, 'rb');
-                if ($stream === false) {
-                    throw new RuntimeException("Failed to open source download for reading: {$resolvedPath}");
-                }
-                try {
-                    $destFile = $destFolder->newFile($destName);
-                    $destFile->setContent($stream);
-                } finally {
-                    if (is_resource($stream)) {
-                        fclose($stream);
-                    }
-                }
-                @unlink($resolvedPath);
-            } elseif (is_dir($resolvedPath)) {
-                $newFolder = $destFolder->newFolder($destName);
-                $this->copyDirectoryToNextcloud($resolvedPath, $newFolder);
-                $this->removeDirectory($resolvedPath);
-            }
-
-            // Rescan folder via Nextcloud VFS scanner to ensure instant visibility
-            $this->scanPath($userId, $cleanTarget);
-
-            $taskId = $task['id'] ?? $task['taskId'] ?? null;
-            if (!empty($taskId)) {
-                $this->taskOwnershipService->markTaskSynced((string)$taskId);
+            $resultFiles = [];
+            foreach ($manifest['files'] as $fileId => $entry) {
+                $resultFiles[] = [
+                    'fileId' => $fileId,
+                    'relativePath' => $entry['source']['relativePath'],
+                    'destination' => $this->joinStoragePath($manifest['targetFolder'], implode('/', $entry['targetSegments'])),
+                    'size' => $entry['source']['size'],
+                    'sha256' => $entry['source']['sha256'],
+                    'status' => $entry['status'],
+                ];
             }
 
             return [
                 'synced' => true,
-                'direct' => false,
-                'folder' => $cleanTarget,
-                'destination' => ($cleanTarget !== '' ? $cleanTarget . '/' : '') . $destName,
-                'fileName' => $destName,
+                'destination' => $destination,
+                'files' => $resultFiles,
+                'fileName' => $manifest['rootMode'] ? $manifest['rootName'] : basename($destination),
+                'folder' => $manifest['targetFolder'],
             ];
-        } catch (\Throwable $e) {
-            $this->logger->error('Failed to sync completed ND Downloader download to Nextcloud: ' . $e->getMessage(), [
-                'app' => 'nddownloader',
-                'user' => $userId,
-                'task' => $task['id'] ?? 'unknown',
-            ]);
+        } catch (Throwable $e) {
+            if ($manifest !== null && $taskId !== '' && $activeFileId !== null
+                && isset($manifest['files'][$activeFileId])
+                && ($manifest['files'][$activeFileId]['status'] ?? '') !== 'imported') {
+                $manifest['files'][$activeFileId]['status'] = 'failed';
+                unset($manifest['files'][$activeFileId]['lastError']);
+                try {
+                    $this->persistManifest($taskId, $manifest);
+                } catch (Throwable) {
+                    // Preserve the original failure while keeping sensitive details out of logs.
+                }
+            }
 
+            $failure = $this->classifyFailure($e);
+            $this->logger->error('Failed to import a completed download into Nextcloud storage', [
+                'app' => 'nddownloader',
+                'task' => $taskId !== '' ? $taskId : 'unknown',
+                'exception' => get_class($e),
+                'reason' => $failure['reason'],
+                'detail' => $failure['detail'],
+            ]);
             return [
                 'synced' => false,
-                'message' => $e->getMessage(),
-                'error' => $e->getMessage(),
+                'message' => $failure['message'],
+                'error' => $failure['reason'],
             ];
         }
     }
 
     /**
-     * Streams an entire directory into Nextcloud Virtual Filesystem.
+     * Removes only regular files named by the backend task manifest.
+     * The caller must first stop the backend task and confirm it no longer exists.
      */
-    private function copyDirectoryToNextcloud(string $srcDir, Folder $destFolder): void {
-        $items = scandir($srcDir);
-        if ($items === false) {
-            return;
-        }
+    public function deleteSourceFiles(array $task): void {
+        $taskId = is_string($task['id'] ?? null) ? $task['id'] : '';
+        $failed = false;
 
-        foreach ($items as $item) {
-            if ($item === '.' || $item === '..') {
-                continue;
+        try {
+            if ($taskId === '' || !is_array($task['files'] ?? null)) {
+                throw new RuntimeException('Invalid task file manifest');
+            }
+            $taskMeta = $this->tasks->getTask($taskId);
+            if ($taskMeta === null || !is_string($taskMeta['user_id'] ?? null)) {
+                throw new RuntimeException('Task ownership record is missing');
             }
 
-            $itemPath = $srcDir . DIRECTORY_SEPARATOR . $item;
-            $safeItemName = $this->sanitizeFileName($item);
+            $context = $this->getTaskContext($taskMeta['user_id'], $task);
+            $sourceRoot = realpath($context['sourceLocalDir']);
+            if ($sourceRoot === false) {
+                throw new RuntimeException('Task source directory is unavailable');
+            }
 
-            if (is_dir($itemPath)) {
-                $subFolder = $destFolder->nodeExists($safeItemName)
-                    ? $destFolder->get($safeItemName)
-                    : $destFolder->newFolder($safeItemName);
-                if ($subFolder instanceof Folder) {
-                    $this->copyDirectoryToNextcloud($itemPath, $subFolder);
-                }
-            } elseif (is_file($itemPath)) {
-                $safeFileName = $safeItemName;
-                $counter = 1;
-                while ($destFolder->nodeExists($safeFileName)) {
-                    $info = pathinfo($safeItemName);
-                    $ext = isset($info['extension']) && $info['extension'] !== '' ? '.' . $info['extension'] : '';
-                    $safeFileName = $info['filename'] . " ($counter)" . $ext;
-                    $counter++;
-                }
-
-                $stream = fopen($itemPath, 'rb');
-                if ($stream !== false) {
-                    try {
-                        $fileNode = $destFolder->newFile($safeFileName);
-                        $fileNode->setContent($stream);
-                    } finally {
-                        fclose($stream);
+            $seen = [];
+            foreach ($task['files'] as $file) {
+                try {
+                    if (!is_array($file)) {
+                        throw new RuntimeException('Invalid task file entry');
                     }
+                    $descriptor = $this->getFileDescriptor($file, $context, false);
+                    $backendPath = $descriptor['backendPath'];
+                    if (isset($seen[$backendPath])) {
+                        continue;
+                    }
+                    $seen[$backendPath] = true;
+
+                    $localPath = $descriptor['localPath'];
+                    $stat = $this->pathMapper->assertNoSymlinkComponents($localPath, false);
+                    if ($stat === null) {
+                        continue;
+                    }
+                    if (($stat['mode'] & 0170000) !== 0100000) {
+                        throw new RuntimeException('Listed source is not a regular file');
+                    }
+
+                    $parentReal = realpath(dirname($localPath));
+                    if ($parentReal === false || !$this->pathMapper->isWithin($parentReal, $sourceRoot)) {
+                        throw new RuntimeException('Listed source is outside the task directory');
+                    }
+
+                    clearstatcache(true, $localPath);
+                    $beforeUnlink = @lstat($localPath);
+                    if ($beforeUnlink === false || ($beforeUnlink['mode'] & 0170000) !== 0100000
+                        || !$this->sameFileIdentity($stat, $beforeUnlink)) {
+                        throw new RuntimeException('Listed source changed during cleanup');
+                    }
+                    if (!@unlink($localPath)) {
+                        throw new RuntimeException('Unable to remove listed source');
+                    }
+                } catch (Throwable) {
+                    $failed = true;
                 }
             }
+        } catch (Throwable) {
+            $failed = true;
+        }
+
+        if ($failed) {
+            $this->logger->warning('Source cleanup left one or more listed files untouched', [
+                'app' => 'nddownloader',
+                'task' => $taskId !== '' ? $taskId : 'unknown',
+            ]);
+            throw new RuntimeException('Source cleanup failed; some listed files may remain');
         }
     }
 
-    /**
-     * Recursively deletes an unlinked staging directory.
-     */
-    private function removeDirectory(string $dir): void {
-        if (!is_dir($dir)) {
-            return;
-        }
-        $items = scandir($dir);
-        if ($items === false) {
-            return;
-        }
-        foreach ($items as $item) {
-            if ($item === '.' || $item === '..') {
-                continue;
-            }
-            $path = $dir . DIRECTORY_SEPARATOR . $item;
-            if (is_dir($path)) {
-                $this->removeDirectory($path);
-            } else {
-                @unlink($path);
-            }
-        }
-        @rmdir($dir);
-    }
-
-    /**
-     * Rescans a folder or user storage in Nextcloud so files appear immediately in the UI.
-     *
-     * @param string $userId Nextcloud user ID
-     * @param string $targetFolder Relative folder inside user storage (e.g. 'Movies' or '')
-     * @return array
-     */
+    /** Rescans a user storage path for compatibility with existing callers. */
     public function scanPath(string $userId, string $targetFolder = ''): array {
         try {
+            $cleanFolder = $this->sanitizeTargetFolder($targetFolder);
             $userFolder = $this->rootFolder->getUserFolder($userId);
-            $cleanFolder = trim(str_replace('\\', '/', $targetFolder), '/');
-
-            if ($cleanFolder !== '' && $userFolder->nodeExists($cleanFolder)) {
-                $node = $userFolder->get($cleanFolder);
-            } else {
+            $node = $this->resolveFolder($userFolder, $cleanFolder, false);
+            if ($node === null) {
                 $node = $userFolder;
             }
 
-            $storage = $node->getStorage();
-            $internalPath = $node->getInternalPath();
-            $scanner = $storage->getScanner();
-            $scanner->scan($internalPath);
-
-            return [
-                'success' => true,
-                'path' => $cleanFolder,
-            ];
-        } catch (\Throwable $e) {
-            $this->logger->error('Failed to scan Nextcloud storage path: ' . $e->getMessage(), [
+            $scanner = $node->getStorage()->getScanner();
+            $scanner->scan($node->getInternalPath());
+            return ['success' => true, 'path' => $cleanFolder];
+        } catch (Throwable $e) {
+            $this->logger->error('Failed to scan Nextcloud storage path', [
                 'app' => 'nddownloader',
-                'user' => $userId,
-                'folder' => $targetFolder,
+                'exception' => get_class($e),
             ]);
+            return ['success' => false, 'error' => 'Storage scan failed.'];
+        }
+    }
 
-            return [
-                'success' => false,
-                'error' => $e->getMessage(),
+    private function getTaskContext(string $userId, array $task): array {
+        $taskId = $task['id'] ?? null;
+        $downloader = $task['downloader'] ?? null;
+        $instanceId = $task['backendInstance'] ?? $task['backend_instance'] ?? null;
+        $sourceDir = $task['sourceDir'] ?? $task['source_dir'] ?? null;
+        if (!is_string($taskId) || !preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]*$/D', $taskId)
+            || !is_string($downloader) || !is_string($instanceId) || !is_string($sourceDir)) {
+            throw new RuntimeException('Task identity is incomplete');
+        }
+
+        $taskMeta = $this->tasks->getTask($taskId);
+        if ($taskMeta === null || ($taskMeta['user_id'] ?? null) !== $userId) {
+            throw new RuntimeException('Task ownership could not be verified');
+        }
+        if (isset($taskMeta['downloader']) && $taskMeta['downloader'] !== $downloader) {
+            throw new RuntimeException('Task backend does not match its ownership record');
+        }
+
+        $backend = $this->config->getBackend($downloader);
+        $backendInstance = $backend['instanceId'] ?? null;
+        if (!is_string($backendInstance) || $backendInstance === '' || $backendInstance !== $instanceId
+            || ($taskMeta['backend_instance'] ?? null) !== $instanceId) {
+            throw new RuntimeException('Task backend instance could not be verified');
+        }
+
+        $downloadDir = $this->pathMapper->normalizeAbsolutePath((string)($backend['downloadDir'] ?? ''));
+        $localDir = $this->pathMapper->normalizeAbsolutePath((string)($backend['localDir'] ?? ''));
+        $sourceDir = $this->pathMapper->normalizeAbsolutePath($sourceDir);
+        $recordedSource = $taskMeta['source_dir'] ?? null;
+        $expectedSource = rtrim($downloadDir, '/') . '/nddownloader/'
+            . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
+        if ($sourceDir !== $expectedSource || $recordedSource !== $sourceDir) {
+            throw new RuntimeException('Task source directory could not be verified');
+        }
+
+        $this->pathMapper->assertDirectory($localDir);
+        $sourceLocalDir = $this->pathMapper->backendToLocalPath($sourceDir, $downloadDir, $localDir);
+        $this->pathMapper->assertDirectory($sourceLocalDir);
+        $realLocalDir = realpath($localDir);
+        $realSourceDir = realpath($sourceLocalDir);
+        if ($realLocalDir === false || $realSourceDir === false
+            || !$this->pathMapper->isWithin($realSourceDir, $realLocalDir) || $realSourceDir === $realLocalDir) {
+            throw new RuntimeException('Task source directory is outside its configured mount');
+        }
+
+        return [
+            'taskId' => $taskId,
+            'downloader' => $downloader,
+            'instanceId' => $instanceId,
+            'downloadDir' => $downloadDir,
+            'localDir' => $localDir,
+            'sourceDir' => $sourceDir,
+            'sourceLocalDir' => $sourceLocalDir,
+            'taskMeta' => $taskMeta,
+        ];
+    }
+
+    private function getSelectedFiles(array $task, array $context): array {
+        if (!is_array($task['files'] ?? null) || $task['files'] === []) {
+            throw new RuntimeException('Task file manifest is empty');
+        }
+
+        $selected = [];
+        $seen = [];
+        foreach ($task['files'] as $file) {
+            if (!is_array($file)) {
+                throw new RuntimeException('Task file manifest is invalid');
+            }
+            $isSelected = $this->isTruthyFlag($file['selected'] ?? null);
+            if (!$isSelected) {
+                continue;
+            }
+            if (!$this->isTruthyFlag($file['completed'] ?? null)) {
+                throw new RuntimeException('A selected task file is not complete');
+            }
+
+            $size = $this->parseFileSize($file['size'] ?? null);
+            $descriptor = $this->getFileDescriptor($file, $context, true);
+            if ($descriptor['size'] !== $size) {
+                throw new RuntimeException('Task file size does not match its manifest');
+            }
+            $fileId = hash('sha256', $context['downloader'] . "\0" . $context['instanceId'] . "\0"
+                . $context['sourceDir'] . "\0" . $descriptor['relativePath']);
+            if (isset($seen[$fileId])) {
+                throw new RuntimeException('Task file manifest contains duplicate paths');
+            }
+            $seen[$fileId] = true;
+            $descriptor['fileId'] = $fileId;
+            $selected[$fileId] = $descriptor;
+        }
+
+        if ($selected === []) {
+            throw new RuntimeException('Task has no selected files to import');
+        }
+        return $selected;
+    }
+
+    private function getFileDescriptor(array $file, array $context, bool $requireSize): array {
+        $relativePath = $file['relativePath'] ?? null;
+        $backendPath = $file['path'] ?? null;
+        if (!is_string($relativePath) || !is_string($backendPath)) {
+            throw new RuntimeException('Task file path is invalid');
+        }
+
+        $relativePath = $this->pathMapper->normalizeRelativePath($relativePath);
+        $backendPath = $this->pathMapper->normalizeAbsolutePath($backendPath);
+        $expectedBackendPath = rtrim($context['sourceDir'], '/') . '/' . $relativePath;
+        if ($backendPath !== $expectedBackendPath) {
+            throw new RuntimeException('Task file path is outside its source directory');
+        }
+        $localPath = $this->pathMapper->backendToLocalPath($backendPath, $context['downloadDir'], $context['localDir']);
+
+        return [
+            'relativePath' => $relativePath,
+            'backendPath' => $backendPath,
+            'localPath' => $localPath,
+            'size' => $requireSize ? $this->parseFileSize($file['size'] ?? null) : null,
+        ];
+    }
+
+    private function createManifest(string $userId, array $task, array $context, array $inputFiles, string $targetFolder): array {
+        $prepared = [];
+        foreach ($inputFiles as $fileId => $descriptor) {
+            $source = $this->inspectSource($descriptor['localPath'], $descriptor['size']);
+            $prepared[$fileId] = [
+                'descriptor' => $descriptor,
+                'stat' => $source['stat'],
+                'sha256' => $source['sha256'],
             ];
         }
+
+        $relativeParts = [];
+        foreach ($prepared as $item) {
+            $relativeParts[] = $this->safeRelativeSegments($item['descriptor']['relativePath']);
+        }
+        $rootMode = count($prepared) > 1;
+        foreach ($relativeParts as $parts) {
+            if (count($parts) > 1) {
+                $rootMode = true;
+            }
+        }
+
+        $commonPrefix = null;
+        if ($rootMode) {
+            foreach ($relativeParts as $parts) {
+                if (count($parts) < 2) {
+                    $commonPrefix = null;
+                    break;
+                }
+                $prefix = $parts[0];
+                if ($commonPrefix === null) {
+                    $commonPrefix = $prefix;
+                } elseif ($commonPrefix !== $prefix) {
+                    $commonPrefix = null;
+                    break;
+                }
+            }
+        }
+
+        $userFolder = $this->rootFolder->getUserFolder($userId);
+        $targetNode = $this->resolveFolder($userFolder, $targetFolder, false);
+        $rootBase = null;
+        $rootName = null;
+        if ($rootMode) {
+            if ($commonPrefix !== null) {
+                $rootBase = $commonPrefix;
+            } else {
+                $rootBase = $this->safeFileName((string)($task['name'] ?? 'download'));
+            }
+            $rootName = $this->chooseAvailableName($targetNode, $rootBase);
+        }
+
+        $manifestFiles = [];
+        foreach ($prepared as $fileId => $item) {
+            $parts = $relativeParts[array_search($fileId, array_keys($prepared), true)];
+            if ($rootMode) {
+                $insideRoot = $commonPrefix !== null ? array_slice($parts, 1) : $parts;
+                if ($insideRoot === []) {
+                    throw new RuntimeException('Task file path cannot be represented safely');
+                }
+                $targetSegments = array_merge([$rootName], $insideRoot);
+            } else {
+                $fileName = $this->safeFileName((string)end($parts));
+                $fileName = $this->chooseAvailableName($targetNode, $fileName);
+                $insideRoot = [$fileName];
+                $targetSegments = [$fileName];
+            }
+
+            $manifestFiles[$fileId] = [
+                'source' => [
+                    'relativePath' => $item['descriptor']['relativePath'],
+                    'path' => $item['descriptor']['backendPath'],
+                    'size' => $item['descriptor']['size'],
+                    'stat' => $item['stat'],
+                    'sha256' => $item['sha256'],
+                ],
+                'pathUnderRoot' => $insideRoot,
+                'targetSegments' => $targetSegments,
+                'tempName' => '.nddownloader-' . bin2hex(random_bytes(16)) . '.tmp',
+                'tempId' => null,
+                'destinationId' => null,
+                'status' => 'planned',
+            ];
+        }
+
+        return [
+            'version' => 1,
+            'task' => [
+                'downloader' => $context['downloader'],
+                'backendInstance' => $context['instanceId'],
+                'sourceDir' => $context['sourceDir'],
+            ],
+            'targetFolder' => $targetFolder,
+            'rootMode' => $rootMode,
+            'rootBase' => $rootBase,
+            'rootName' => $rootName,
+            'rootFolderId' => null,
+            'commonPrefix' => $commonPrefix,
+            'files' => $manifestFiles,
+        ];
+    }
+
+    private function assertManifestMatches(array $manifest, array $context, array $inputFiles, string $targetFolder): void {
+        if (($manifest['version'] ?? null) !== 1 || !is_array($manifest['files'] ?? null)
+            || !is_array($manifest['task'] ?? null)
+            || ($manifest['task']['downloader'] ?? null) !== $context['downloader']
+            || ($manifest['task']['backendInstance'] ?? null) !== $context['instanceId']
+            || ($manifest['task']['sourceDir'] ?? null) !== $context['sourceDir']) {
+            throw new RuntimeException('Stored import plan does not match this task');
+        }
+        if (($manifest['targetFolder'] ?? null) !== $targetFolder) {
+            throw new RuntimeException('Task import target changed after planning');
+        }
+
+        $storedIds = array_keys($manifest['files']);
+        $inputIds = array_keys($inputFiles);
+        sort($storedIds);
+        sort($inputIds);
+        if ($storedIds !== $inputIds) {
+            throw new RuntimeException('Task file selection changed after planning');
+        }
+
+        foreach ($inputFiles as $fileId => $descriptor) {
+            $entry = $manifest['files'][$fileId] ?? null;
+            if (!is_array($entry) || !is_array($entry['source'] ?? null)
+                || ($entry['source']['relativePath'] ?? null) !== $descriptor['relativePath']
+                || ($entry['source']['path'] ?? null) !== $descriptor['backendPath']
+                || ($entry['source']['size'] ?? null) !== $descriptor['size']) {
+                throw new RuntimeException('Task file manifest changed after planning');
+            }
+        }
+    }
+
+    private function refreshManifestSources(array &$manifest, array $inputFiles): void {
+        foreach ($inputFiles as $fileId => $descriptor) {
+            $entry = $manifest['files'][$fileId];
+            if (($entry['status'] ?? '') === 'imported') {
+                $stat = $this->pathMapper->assertRegularFile($descriptor['localPath']);
+                if ($this->statIdentity($stat) !== ($entry['source']['stat'] ?? null)) {
+                    throw new RuntimeException('Task source file changed after planning');
+                }
+                continue;
+            }
+
+            $source = $this->inspectSource($descriptor['localPath'], $descriptor['size']);
+            if ($source['stat'] !== ($entry['source']['stat'] ?? null)
+                || !hash_equals((string)($entry['source']['sha256'] ?? ''), $source['sha256'])) {
+                throw new RuntimeException('Task source file changed after planning');
+            }
+        }
+    }
+
+    private function importOneFile(Folder $userFolder, string $taskId, array &$manifest, string $fileId): void {
+        $entry = &$manifest['files'][$fileId];
+        $targetFolder = $manifest['targetFolder'];
+        $targetSegments = $entry['targetSegments'];
+        $fileName = (string)end($targetSegments);
+
+        if (($entry['status'] ?? '') === 'imported') {
+            [$parent, $name] = $this->resolveFileParent($userFolder, $targetFolder, $manifest, $entry, false);
+            $node = $parent->nodeExists($name) ? $parent->get($name) : null;
+            if (!$node instanceof File || !$this->sameNodeId($node, $entry['destinationId'] ?? null)) {
+                throw new RuntimeException('Imported destination was removed or changed');
+            }
+            $this->assertFileContent($node, (int)$entry['source']['size'], (string)$entry['source']['sha256']);
+            return;
+        }
+
+        [$parent, $name] = $this->resolveFileParent($userFolder, $targetFolder, $manifest, $entry, true);
+        if ($parent->nodeExists($name)) {
+            $existing = $parent->get($name);
+            $expectedId = $entry['destinationId'] ?? $entry['tempId'] ?? null;
+            if ($existing instanceof File && $expectedId !== null && $this->sameNodeId($existing, $expectedId)) {
+                $this->assertFileContent($existing, (int)$entry['source']['size'], (string)$entry['source']['sha256']);
+                $entry['destinationId'] = $this->nodeId($existing);
+                $entry['status'] = 'imported';
+                $this->persistManifest($taskId, $manifest);
+                return;
+            }
+
+            throw new RuntimeException('Destination path is already occupied');
+        }
+
+        $tempFile = $this->getOrCreateTempFile($parent, $taskId, $manifest, $fileId);
+        $expectedSize = (int)$entry['source']['size'];
+        $expectedHash = (string)$entry['source']['sha256'];
+
+        if (!$this->fileHasExpectedContent($tempFile, $expectedSize, $expectedHash)) {
+            $backend = $this->config->getBackend($manifest['task']['downloader']);
+            $descriptor = [
+                'localPath' => $this->pathMapper->backendToLocalPath(
+                    (string)$entry['source']['path'],
+                    $this->pathMapper->normalizeAbsolutePath((string)$backend['downloadDir']),
+                    $this->pathMapper->normalizeAbsolutePath((string)$backend['localDir'])
+                ),
+                'size' => $expectedSize,
+            ];
+            $this->writeSourceToVfs($descriptor['localPath'], $tempFile, $entry['source']['stat']);
+            $this->assertFileContent($tempFile, $expectedSize, $expectedHash);
+        }
+
+        $entry['status'] = 'written';
+        $this->persistManifest($taskId, $manifest);
+
+        if ($parent->nodeExists($name)) {
+            $existing = $parent->get($name);
+            if (!$existing instanceof File || !$this->sameNodeId($existing, $entry['tempId'])) {
+                throw new RuntimeException('Destination path is already occupied');
+            }
+            $this->assertFileContent($existing, $expectedSize, $expectedHash);
+            $entry['destinationId'] = $this->nodeId($existing);
+            $entry['status'] = 'imported';
+            $this->persistManifest($taskId, $manifest);
+            return;
+        }
+
+        $moved = $tempFile->move(rtrim($parent->getPath(), '/') . '/' . $name);
+        if (!$moved instanceof File) {
+            $moved = $parent->nodeExists($name) ? $parent->get($name) : null;
+        }
+        if (!$moved instanceof File || !$this->sameNodeId($moved, $entry['tempId'])) {
+            throw new RuntimeException('Unable to verify the completed storage import');
+        }
+        $entry['destinationId'] = $this->nodeId($moved);
+        $entry['status'] = 'imported';
+        $this->persistManifest($taskId, $manifest);
+    }
+
+    private function getOrCreateTempFile(Folder $parent, string $taskId, array &$manifest, string $fileId): File {
+        $entry = &$manifest['files'][$fileId];
+        for ($attempt = 0; $attempt < 20; $attempt++) {
+            $name = (string)$entry['tempName'];
+            if ($parent->nodeExists($name)) {
+                $candidate = $parent->get($name);
+                if ($candidate instanceof File && $entry['tempId'] !== null
+                    && $this->sameNodeId($candidate, $entry['tempId'])) {
+                    return $candidate;
+                }
+                $entry['tempName'] = '.nddownloader-' . bin2hex(random_bytes(16)) . '.tmp';
+                $entry['tempId'] = null;
+                $entry['status'] = 'planned';
+                $this->persistManifest($taskId, $manifest);
+                continue;
+            }
+
+            $candidate = $parent->newFile($name);
+            if (!$candidate instanceof File) {
+                throw new RuntimeException('Unable to create a temporary storage file');
+            }
+            $entry['tempId'] = $this->nodeId($candidate);
+            $entry['status'] = 'writing';
+            $this->persistManifest($taskId, $manifest);
+            return $candidate;
+        }
+        throw new RuntimeException('Unable to reserve a temporary storage file');
+    }
+
+    private function writeSourceToVfs(string $sourcePath, File $destination, array $expectedStat): void {
+        $stat = $this->pathMapper->assertRegularFile($sourcePath);
+        if ($this->statIdentity($stat) !== $expectedStat) {
+            throw new RuntimeException('Task source file changed during import');
+        }
+
+        $stream = @fopen($sourcePath, 'rb');
+        if ($stream === false) {
+            throw new RuntimeException('Unable to read a listed task file');
+        }
+        try {
+            $openedStat = fstat($stream);
+            if ($openedStat === false || $this->statIdentity($openedStat) !== $expectedStat
+                || ($openedStat['mode'] & 0170000) !== 0100000) {
+                throw new RuntimeException('Task source file changed during import');
+            }
+
+            $destination->putContent($stream);
+            // Nextcloud storage implementations may consume and close the input stream.
+            $afterRead = is_resource($stream) ? fstat($stream) : $openedStat;
+            clearstatcache(true, $sourcePath);
+            $afterPath = @lstat($sourcePath);
+            if ($afterRead === false || $afterPath === false
+                || $this->statIdentity($afterRead) !== $expectedStat
+                || $this->statIdentity($afterPath) !== $expectedStat) {
+                throw new RuntimeException('Task source file changed during import');
+            }
+        } finally {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+        }
+    }
+
+    private function inspectSource(string $path, int $expectedSize): array {
+        $stat = $this->pathMapper->assertRegularFile($path);
+        $identity = $this->statIdentity($stat);
+        if ($identity['size'] !== $expectedSize) {
+            throw new RuntimeException('Task file size does not match its manifest');
+        }
+
+        $stream = @fopen($path, 'rb');
+        if ($stream === false) {
+            throw new RuntimeException('Unable to read a listed task file');
+        }
+        try {
+            $openedStat = fstat($stream);
+            if ($openedStat === false || $this->statIdentity($openedStat) !== $identity
+                || ($openedStat['mode'] & 0170000) !== 0100000) {
+                throw new RuntimeException('Task source file changed during validation');
+            }
+
+            $hashContext = hash_init('sha256');
+            $bytes = hash_update_stream($hashContext, $stream);
+            $hash = hash_final($hashContext);
+            $afterRead = fstat($stream);
+            clearstatcache(true, $path);
+            $afterPath = @lstat($path);
+            if ($bytes === false || $bytes !== $expectedSize || $afterRead === false || $afterPath === false
+                || $this->statIdentity($afterRead) !== $identity || $this->statIdentity($afterPath) !== $identity) {
+                throw new RuntimeException('Task source file changed during validation');
+            }
+        } finally {
+            fclose($stream);
+        }
+
+        return ['stat' => $identity, 'sha256' => $hash];
+    }
+
+    private function assertFileContent(File $file, int $expectedSize, string $expectedHash): void {
+        $actual = $this->hashVfsFile($file);
+        if ($actual['size'] !== $expectedSize || !hash_equals($expectedHash, $actual['sha256'])) {
+            throw new RuntimeException('Storage file content does not match the task source');
+        }
+    }
+
+    private function fileHasExpectedContent(File $file, int $expectedSize, string $expectedHash): bool {
+        try {
+            $this->assertFileContent($file, $expectedSize, $expectedHash);
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    private function hashVfsFile(File $file): array {
+        $stream = $file->fopen('r');
+        if (!is_resource($stream)) {
+            throw new RuntimeException('Unable to verify a storage file');
+        }
+        try {
+            $hashContext = hash_init('sha256');
+            $bytes = hash_update_stream($hashContext, $stream);
+            if ($bytes === false) {
+                throw new RuntimeException('Unable to verify a storage file');
+            }
+            return ['size' => $bytes, 'sha256' => hash_final($hashContext)];
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    private function resolveFileParent(
+        Folder $userFolder,
+        string $targetFolder,
+        array &$manifest,
+        array $entry,
+        bool $create
+    ): array {
+        $baseFolder = $this->resolveFolder($userFolder, $targetFolder, $create);
+        if ($baseFolder === null) {
+            throw new RuntimeException('Storage destination folder is unavailable');
+        }
+
+        $segments = $entry['targetSegments'];
+        if ($manifest['rootMode']) {
+            $rootFolder = $this->ensureTaskRootFolder($userFolder, $manifest, $create);
+            if (!$rootFolder instanceof Folder) {
+                throw new RuntimeException('Storage destination folder is unavailable');
+            }
+            $segments = array_slice($segments, 1);
+            if ($segments === []) {
+                throw new RuntimeException('Task destination path is invalid');
+            }
+            $baseFolder = $rootFolder;
+        }
+
+        $name = (string)array_pop($segments);
+        foreach ($segments as $segment) {
+            if ($baseFolder->nodeExists($segment)) {
+                $node = $baseFolder->get($segment);
+                if (!$node instanceof Folder) {
+                    throw new RuntimeException('A destination path component is not a folder');
+                }
+                $baseFolder = $node;
+            } elseif ($create) {
+                $baseFolder = $baseFolder->newFolder($segment);
+            } else {
+                return [null, $name];
+            }
+        }
+
+        return [$baseFolder, $name];
+    }
+
+    private function ensureTaskRootFolder(Folder $userFolder, array &$manifest, bool $create): ?Folder {
+        if (!$manifest['rootMode']) {
+            return null;
+        }
+
+        $targetFolder = $this->resolveFolder($userFolder, $manifest['targetFolder'], $create);
+        if ($targetFolder === null) {
+            return null;
+        }
+
+        for ($attempt = 0; $attempt < 20; $attempt++) {
+            $rootName = (string)$manifest['rootName'];
+            if ($targetFolder->nodeExists($rootName)) {
+                $node = $targetFolder->get($rootName);
+                if (!$node instanceof Folder) {
+                    if (!$create) {
+                        return null;
+                    }
+                    throw new RuntimeException('Destination path is already occupied');
+                }
+                if ($manifest['rootFolderId'] === null) {
+                    if (!$create) {
+                        return null;
+                    }
+                    throw new RuntimeException('Destination path is already occupied');
+                }
+                if (!$this->sameNodeId($node, $manifest['rootFolderId'])) {
+                    throw new RuntimeException('Task destination folder changed after planning');
+                }
+                return $node;
+            }
+
+            if (!$create) {
+                return null;
+            }
+            if ($manifest['rootFolderId'] !== null) {
+                throw new RuntimeException('Task destination folder was removed');
+            }
+
+            try {
+                $node = $targetFolder->newFolder($rootName);
+            } catch (Throwable) {
+                throw new RuntimeException('Destination path is already occupied');
+            }
+            $manifest['rootFolderId'] = $this->nodeId($node);
+            $this->persistManifest((string)($manifest['taskId'] ?? ''), $manifest);
+            return $node;
+        }
+
+        throw new RuntimeException('Unable to reserve the task destination folder');
+    }
+
+    private function resolveFolder(Folder $userFolder, string $path, bool $create): ?Folder {
+        $folder = $userFolder;
+        if ($path === '') {
+            return $folder;
+        }
+
+        foreach (explode('/', $path) as $segment) {
+            if ($folder->nodeExists($segment)) {
+                $node = $folder->get($segment);
+                if (!$node instanceof Folder) {
+                    throw new RuntimeException('A destination path component is not a folder');
+                }
+                $folder = $node;
+            } elseif ($create) {
+                $folder = $folder->newFolder($segment);
+            } else {
+                return null;
+            }
+        }
+        return $folder;
+    }
+
+    private function chooseAvailableName(?Folder $folder, string $baseName): string {
+        if ($folder === null || !$folder->nodeExists($baseName)) {
+            return $baseName;
+        }
+
+        $info = pathinfo($baseName);
+        $extension = isset($info['extension']) && $info['extension'] !== '' ? '.' . $info['extension'] : '';
+        $stem = $info['filename'] ?? $baseName;
+        for ($counter = 1; $counter <= 10000; $counter++) {
+            $candidate = $stem . ' (' . $counter . ')' . $extension;
+            if (!$folder->nodeExists($candidate)) {
+                return $candidate;
+            }
+        }
+        throw new RuntimeException('Unable to choose a collision-free destination name');
+    }
+
+    private function safeRelativeSegments(string $relativePath): array {
+        $segments = explode('/', $relativePath);
+        return array_map(fn (string $segment): string => $this->safeFileName($segment), $segments);
+    }
+
+    private function safeFileName(string $name): string {
+        $safe = preg_replace('~[/\\\\\x00-\x1F\x7F]~', '', $name);
+        $safe = trim((string)$safe);
+        if ($safe === '' || $safe === '.' || $safe === '..') {
+            return 'download';
+        }
+        return $safe;
+    }
+
+    private function decodeManifest(mixed $raw): ?array {
+        if ($raw === null || $raw === '') {
+            return null;
+        }
+        if (is_array($raw)) {
+            return $raw;
+        }
+        if (!is_string($raw)) {
+            throw new RuntimeException('Stored import plan is invalid');
+        }
+        try {
+            $manifest = json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
+        } catch (Throwable) {
+            throw new RuntimeException('Stored import plan is invalid');
+        }
+        if (!is_array($manifest)) {
+            throw new RuntimeException('Stored import plan is invalid');
+        }
+        return $manifest;
+    }
+
+    private function persistManifest(string $taskId, array &$manifest): void {
+        if ($taskId === '') {
+            throw new RuntimeException('Task identity is incomplete');
+        }
+        $manifest['taskId'] = $taskId;
+        $encoded = json_encode($manifest, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        $this->tasks->updateTask($taskId, ['import_manifest' => $encoded]);
+    }
+
+    private function manifestDestination(array $manifest): string {
+        $path = $manifest['rootMode']
+            ? (string)$manifest['rootName']
+            : implode('/', $manifest['files'][array_key_first($manifest['files'])]['targetSegments']);
+        return $this->joinStoragePath($manifest['targetFolder'], $path);
+    }
+
+    private function joinStoragePath(string $folder, string $path): string {
+        return $folder === '' ? $path : $folder . '/' . $path;
+    }
+
+    private function statIdentity(array $stat): array {
+        foreach (['dev', 'ino', 'size', 'mtime', 'ctime'] as $key) {
+            if (!array_key_exists($key, $stat)) {
+                throw new RuntimeException('Unable to verify source file identity');
+            }
+        }
+        return [
+            'dev' => (string)$stat['dev'],
+            'ino' => (string)$stat['ino'],
+            'size' => (int)$stat['size'],
+            'mtime' => (string)$stat['mtime'],
+            'ctime' => (string)$stat['ctime'],
+        ];
+    }
+
+    private function sameFileIdentity(array $left, array $right): bool {
+        try {
+            return $this->statIdentity($left) === $this->statIdentity($right);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    private function nodeId(Node $node): string {
+        $id = $node->getId();
+        if ((!is_int($id) && !is_string($id)) || !preg_match('/^[1-9][0-9]*$/D', (string)$id)) {
+            throw new RuntimeException('Unable to verify storage node identity');
+        }
+        return (string)$id;
+    }
+
+    private function sameNodeId(Node $node, mixed $expectedId): bool {
+        return $expectedId !== null && $this->nodeId($node) === (string)$expectedId;
+    }
+
+    private function isTruthyFlag(mixed $value): bool {
+        return $value === true || $value === 1 || $value === '1';
+    }
+
+    private function parseFileSize(mixed $size): int {
+        if (is_int($size) && $size >= 0) {
+            return $size;
+        }
+        if (is_string($size) && preg_match('/^(0|[1-9][0-9]*)$/D', $size)) {
+            $parsed = filter_var($size, FILTER_VALIDATE_INT);
+            if ($parsed !== false && $parsed >= 0) {
+                return $parsed;
+            }
+        }
+        throw new RuntimeException('Task file size is invalid');
+    }
+
+    private function classifyFailure(Throwable $error): array {
+        $probe = strtolower(get_class($error) . ' ' . $error->getMessage());
+        if (preg_match('/quota|not enough space|no space left|storage full|not_enough_space/', $probe)) {
+            return [
+                'reason' => 'quota_exceeded',
+                'detail' => 'quota or storage capacity limit',
+                'message' => 'Nextcloud storage quota was exceeded. Free storage space and retry.',
+            ];
+        }
+        if (str_contains($probe, 'not complete') || str_contains($probe, 'selected files to import')) {
+            return [
+                'reason' => 'file_incomplete',
+                'detail' => 'download or selected file is incomplete',
+                'message' => 'The download or a selected file is incomplete. Wait for completion and retry.',
+            ];
+        }
+        if (str_contains($probe, 'already occupied') || str_contains($probe, 'destination folder changed')
+            || str_contains($probe, 'destination was removed or changed')) {
+            return [
+                'reason' => 'destination_conflict',
+                'detail' => 'planned destination is occupied or changed',
+                'message' => 'The planned destination name is occupied or changed. Resolve the conflict and retry.',
+            ];
+        }
+        if (str_contains($probe, 'source file changed') || str_contains($probe, 'selection changed')
+            || str_contains($probe, 'manifest changed') || str_contains($probe, 'source file identity')) {
+            return [
+                'reason' => 'source_changed',
+                'detail' => 'task source or selection changed, or its identity could not be verified',
+                'message' => 'A source file or the task selection changed after planning. Refresh the task and retry.',
+            ];
+        }
+        if ($error instanceof InvalidArgumentException || str_contains($probe, 'path traversal')
+            || str_contains($probe, 'invalid path') || str_contains($probe, 'invalid relative download path')
+            || str_contains($probe, 'target path')) {
+            return [
+                'reason' => 'invalid_destination',
+                'detail' => 'destination path failed validation',
+                'message' => 'The destination folder is invalid. Choose a folder inside your Nextcloud files.',
+            ];
+        }
+        if (str_contains($probe, 'ownership') || str_contains($probe, 'backend instance')
+            || str_contains($probe, 'task identity') || str_contains($probe, 'task source directory could not be verified')) {
+            return [
+                'reason' => 'task_identity',
+                'detail' => 'task ownership or backend identity could not be verified',
+                'message' => 'Task ownership or downloader configuration could not be verified. Refresh the task and check its backend.',
+            ];
+        }
+        if (str_contains($probe, 'download path') || str_contains($probe, 'source directory')
+            || str_contains($probe, 'listed source') || str_contains($probe, 'unable to read')
+            || str_contains($probe, 'regular file') || str_contains($probe, 'symbolic link')) {
+            return [
+                'reason' => 'source_unavailable',
+                'detail' => 'listed source is missing, unreadable, or unsafe',
+                'message' => 'A listed source file is unavailable or unsafe. Check the downloader mount and task file list, then retry.',
+            ];
+        }
+        if (str_contains($probe, 'permission') || str_contains($probe, 'not permitted')
+            || str_contains($probe, 'unable to create') || str_contains($probe, 'storage file')
+            || str_contains($probe, 'storage destination')) {
+            return [
+                'reason' => 'storage_access',
+                'detail' => 'Nextcloud storage operation was denied or unavailable',
+                'message' => 'Nextcloud could not write or verify the destination. Check storage permissions and retry.',
+            ];
+        }
+
+        return [
+            'reason' => 'storage_error',
+            'detail' => 'unclassified storage import failure',
+            'message' => 'Storage import failed. Check Nextcloud storage health and retry.',
+        ];
     }
 }

@@ -85,7 +85,7 @@ class UrlValidator {
             throw new InvalidArgumentException("Access to host '{$cleanHost}' is restricted");
         }
 
-        $allowPrivate = $this->config->getAppValue('nddownloader', self::CONFIG_ALLOW_PRIVATE, 'no') === 'yes';
+        $allowPrivate = filter_var($this->policy('allowPrivateNetwork', self::CONFIG_ALLOW_PRIVATE, 'no'), FILTER_VALIDATE_BOOL);
 
         // Collect resolved IP addresses
         $ips = [];
@@ -125,7 +125,7 @@ class UrlValidator {
      * @throws InvalidArgumentException
      */
     private function enforceDomainLists(string $host): void {
-        $denylistRaw = (string)$this->config->getAppValue('nddownloader', self::CONFIG_DOMAIN_DENYLIST, '');
+        $denylistRaw = (string)$this->policy('domainDenylist', self::CONFIG_DOMAIN_DENYLIST, '');
         if (trim($denylistRaw) !== '') {
             $denyRules = $this->parseListRules($denylistRaw);
             foreach ($denyRules as $rule) {
@@ -135,7 +135,7 @@ class UrlValidator {
             }
         }
 
-        $allowlistRaw = (string)$this->config->getAppValue('nddownloader', self::CONFIG_DOMAIN_ALLOWLIST, '');
+        $allowlistRaw = (string)$this->policy('domainAllowlist', self::CONFIG_DOMAIN_ALLOWLIST, '');
         if (trim($allowlistRaw) !== '') {
             $allowRules = $this->parseListRules($allowlistRaw);
             $isAllowed = false;
@@ -167,6 +167,17 @@ class UrlValidator {
             }
         }
         return $rules;
+    }
+
+    private function policy(string $key, string $legacy, mixed $default): mixed {
+        $raw = (string)$this->config->getAppValue('nddownloader', 'downloaders_v2', '');
+        if ($raw !== '') {
+            $settings = json_decode($raw, true, 32, JSON_THROW_ON_ERROR);
+            if (array_key_exists($key, $settings)) {
+                return $settings[$key];
+            }
+        }
+        return $this->config->getAppValue('nddownloader', $legacy, $default);
     }
 
     /**

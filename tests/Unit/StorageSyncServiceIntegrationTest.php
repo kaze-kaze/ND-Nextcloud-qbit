@@ -4,326 +4,376 @@ declare(strict_types=1);
 
 namespace OCA\NdDownloader\Tests\Unit;
 
+use OCA\NdDownloader\Service\DownloaderConfig;
 use OCA\NdDownloader\Service\StorageSyncService;
-use OCA\NdDownloader\Service\TaskOwnershipService;
+use OCA\NdDownloader\Tests\Support\InMemoryConfig;
+use OCA\NdDownloader\Tests\Support\InMemoryCrypto;
+use OCA\NdDownloader\Tests\Support\InMemoryTaskOwnershipService;
+use OCA\NdDownloader\Tests\Support\TestLogger;
 use OCP\Files\File;
 use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
-use OCP\IConfig;
-use Psr\Log\LoggerInterface;
+use RuntimeException;
 
 class StorageSyncServiceIntegrationTest {
-    private function removeDirRecursive(string $dir): void {
-        if (!is_dir($dir)) {
-            return;
-        }
-        $items = scandir($dir);
-        if ($items === false) {
-            return;
-        }
-        foreach ($items as $item) {
-            if ($item === '.' || $item === '..') {
-                continue;
-            }
-            $path = $dir . DIRECTORY_SEPARATOR . $item;
-            if (is_dir($path)) {
-                $this->removeDirRecursive($path);
-            } else {
-                @unlink($path);
-            }
-        }
-        @rmdir($dir);
-    }
+	private function removeDirRecursive(string $dir): void {
+		if (!is_dir($dir) || is_link($dir)) {
+			@unlink($dir);
+			return;
+		}
+		$items = scandir($dir);
+		if ($items === false) {
+			return;
+		}
+		foreach ($items as $item) {
+			if ($item === '.' || $item === '..') {
+				continue;
+			}
+			$path = $dir . DIRECTORY_SEPARATOR . $item;
+			if (is_dir($path) && !is_link($path)) {
+				$this->removeDirRecursive($path);
+			} else {
+				@unlink($path);
+			}
+		}
+		@rmdir($dir);
+	}
 
-    private function createFixture(): array {
-        $tempDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nd_test_staging_' . uniqid('', true);
-        mkdir($tempDir, 0777, true);
+	private function createFixture(string $userId = 'alice', string $taskId = 'task-storage-1'): array {
+	$tempDir = realpath(sys_get_temp_dir()) . DIRECTORY_SEPARATOR . 'nd_storage_' . bin2hex(random_bytes(8));
+		$downloadDir = '/downloads/aria2';
+		$localDir = $tempDir . DIRECTORY_SEPARATOR . 'local';
+		$sourceDir = $downloadDir . '/nddownloader/' . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
+		$sourceLocalDir = $localDir . '/nddownloader/' . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
+		mkdir($sourceLocalDir, 0777, true);
 
-        $userRoot = new Folder('/');
-        $rootFolder = new class($userRoot) implements IRootFolder {
-            private Folder $folder;
-            public function __construct(Folder $folder) {
-                $this->folder = $folder;
-            }
-            public function getUserFolder(string $userId): Folder {
-                return $this->folder;
-            }
-        };
+		$config = new DownloaderConfig(new InMemoryConfig(), new InMemoryCrypto());
+		$config->save(['aria2' => [
+			'enabled' => true,
+			'endpoint' => 'http://aria2.invalid:6800/jsonrpc',
+			'secret' => 'test-only-secret',
+			'downloadDir' => $downloadDir,
+			'localDir' => $localDir,
+		]], 'aria2');
+		$backend = $config->getBackend('aria2');
 
-        $logger = new class implements LoggerInterface {
-            public array $logs = [];
-            public function emergency($m, array $c = []): void { $this->logs[] = ['emergency', $m]; }
-            public function alert($m, array $c = []): void { $this->logs[] = ['alert', $m]; }
-            public function critical($m, array $c = []): void { $this->logs[] = ['critical', $m]; }
-            public function error($m, array $c = []): void { $this->logs[] = ['error', $m]; }
-            public function warning($m, array $c = []): void { $this->logs[] = ['warning', $m]; }
-            public function notice($m, array $c = []): void { $this->logs[] = ['notice', $m]; }
-            public function info($m, array $c = []): void { $this->logs[] = ['info', $m]; }
-            public function debug($m, array $c = []): void { $this->logs[] = ['debug', $m]; }
-            public function log($l, $m, array $c = []): void { $this->logs[] = [$l, $m]; }
-        };
+		$userRoot = new Folder('/' . $userId . '/files', 'files');
+		$rootFolder = new class($userRoot) implements IRootFolder {
+			public function __construct(private Folder $folder) {
+			}
 
-        $config = new class($tempDir) implements IConfig {
-            private string $saveDir;
-            public function __construct(string $saveDir) {
-                $this->saveDir = $saveDir;
-            }
-            public function getAppValue(string $app, string $key, $default = null) {
-                if ($key === 'nddownloader_save_dir') {
-                    return $this->saveDir;
-                }
-                return $default;
-            }
-            public function setAppValue(string $app, string $key, $value) {}
-            public function deleteAppValue(string $app, string $key) {}
-            public function getSystemValue(string $key, $default = null) { return $default; }
-        };
+			public function getUserFolder(string $uid): Folder {
+				return $this->folder;
+			}
+		};
 
-        $taskOwnership = new class extends TaskOwnershipService {
-            public array $syncedTasks = [];
-            public function __construct() {}
-            public function markTaskSynced(string $taskId): void {
-                $this->syncedTasks[] = $taskId;
-            }
-        };
+		$tasks = new InMemoryTaskOwnershipService();
+		$tasks->seedTask([
+			'task_id' => $taskId,
+			'user_id' => $userId,
+			'downloader' => 'aria2',
+			'backend_instance' => $backend['instanceId'],
+			'source_dir' => $sourceDir,
+			'import_manifest' => null,
+			'destination' => '',
+		]);
 
-        $service = new StorageSyncService($rootFolder, $logger, $config, $taskOwnership);
+		return [
+			'service' => new StorageSyncService($rootFolder, new TestLogger(), $config, $tasks),
+			'config' => $config,
+			'tasks' => $tasks,
+			'userRoot' => $userRoot,
+			'tempDir' => $tempDir,
+			'localDir' => $localDir,
+			'sourceDir' => $sourceDir,
+			'sourceLocalDir' => $sourceLocalDir,
+			'userId' => $userId,
+			'taskId' => $taskId,
+			'backendInstance' => $backend['instanceId'],
+		];
+	}
 
-        return [
-            'service' => $service,
-            'userRoot' => $userRoot,
-            'tempDir' => $tempDir,
-            'taskOwnership' => $taskOwnership,
-            'logger' => $logger,
-        ];
-    }
+	private function writeSource(array $fixture, string $relativePath, string $content): string {
+		$path = $fixture['sourceLocalDir'] . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relativePath);
+		$parent = dirname($path);
+		if (!is_dir($parent)) {
+			mkdir($parent, 0777, true);
+		}
+		file_put_contents($path, $content);
+		return $path;
+	}
 
-    public function testSyncSingleFileSuccess(): void {
-        $fixture = $this->createFixture();
-        $service = $fixture['service'];
-        $userRoot = $fixture['userRoot'];
-        $tempDir = $fixture['tempDir'];
-        $taskOwnership = $fixture['taskOwnership'];
+	private function taskFile(array $fixture, string $relativePath, int $size, bool $selected = true, bool $completed = true): array {
+		return [
+			'path' => rtrim($fixture['sourceDir'], '/') . '/' . $relativePath,
+			'relativePath' => $relativePath,
+			'size' => $size,
+			'selected' => $selected,
+			'completed' => $completed,
+		];
+	}
 
-        try {
-            $filePath = $tempDir . DIRECTORY_SEPARATOR . 'ubuntu-server.iso';
-            file_put_contents($filePath, 'ISO-PAYLOAD-BYTES-12345');
+	private function task(array $fixture, array $files, string $name = 'archive'): array {
+		return [
+			'id' => $fixture['taskId'],
+			'downloader' => 'aria2',
+			'backendInstance' => $fixture['backendInstance'],
+			'sourceDir' => $fixture['sourceDir'],
+			'name' => $name,
+			'downloadComplete' => true,
+			'files' => $files,
+		];
+	}
 
-            $task = [
-                'id' => 'task-ubuntu-1',
-                'name' => 'ubuntu-server.iso',
-                'finalPath' => $filePath,
-            ];
+	private function vfsFile(Folder $root, string $path): File {
+		$segments = explode('/', $path);
+		$name = array_pop($segments);
+		$folder = $root;
+		foreach ($segments as $segment) {
+			$node = $folder->get($segment);
+			assert($node instanceof Folder);
+			$folder = $node;
+		}
+		$file = $folder->get((string)$name);
+		assert($file instanceof File);
+		return $file;
+	}
 
-            $result = $service->syncCompletedTask('alice', $task, 'ISOs/Linux');
+	private function putVfsFile(File $file, string $content): void {
+		$stream = fopen('php://temp', 'w+b');
+		assert(is_resource($stream));
+		fwrite($stream, $content);
+		rewind($stream);
+		$file->putContent($stream);
+		fclose($stream);
+	}
 
-            assert($result['synced'] === true, 'Task should be successfully synced');
-            assert($result['destination'] === 'ISOs/Linux/ubuntu-server.iso', 'Destination path should match');
-            assert($userRoot->nodeExists('ISOs'), 'ISOs folder must exist');
+	public function testImportsIntoUserRootAndKeepsSource(): void {
+		$fixture = $this->createFixture();
+		try {
+			$content = 'ISO-PAYLOAD-BYTES-12345';
+			$source = $this->writeSource($fixture, 'ubuntu-server.iso', $content);
+			$result = $fixture['service']->syncCompletedTask(
+				$fixture['userId'],
+				$this->task($fixture, [$this->taskFile($fixture, 'ubuntu-server.iso', strlen($content))], 'ubuntu-server.iso'),
+				''
+			);
 
-            /** @var Folder $isos */
-            $isos = $userRoot->get('ISOs');
-            assert($isos instanceof Folder);
-            assert($isos->nodeExists('Linux'), 'Linux folder must exist');
+			assert($result['synced'] === true, $result['message'] ?? 'Import should succeed');
+			assert($result['destination'] === 'ubuntu-server.iso', 'An empty target must resolve to the user root');
+			$file = $this->vfsFile($fixture['userRoot'], 'ubuntu-server.iso');
+			assert($file->getContent() === $content);
+			assert($file->lastPutContentReceivedResource === true, 'VFS writes must use File::putContent(resource)');
+			assert(file_exists($source), 'Import must preserve the downloader source');
+			assert($fixture['tasks']->records[$fixture['taskId']]['destination'] === 'ubuntu-server.iso');
+			$manifest = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+			assert(count($manifest['files']) === 1);
+			assert(reset($manifest['files'])['status'] === 'imported');
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
 
-            /** @var Folder $linux */
-            $linux = $isos->get('Linux');
-            assert($linux instanceof Folder);
-            assert($linux->nodeExists('ubuntu-server.iso'), 'File must exist in VFS');
+	public function testSameNamedFilesUseOneCollisionRenamedRootFolder(): void {
+		$fixture = $this->createFixture(taskId: 'task-same-name-1');
+		try {
+			$fixture['userRoot']->newFolder('archive');
+			$first = 'first copy';
+			$second = 'second copy';
+			$this->writeSource($fixture, 'one/duplicate.txt', $first);
+			$this->writeSource($fixture, 'two/duplicate.txt', $second);
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'one/duplicate.txt', strlen($first)),
+				$this->taskFile($fixture, 'two/duplicate.txt', strlen($second)),
+			], 'archive'));
 
-            /** @var File $file */
-            $file = $linux->get('ubuntu-server.iso');
-            assert($file instanceof File);
-            assert($file->getContent() === 'ISO-PAYLOAD-BYTES-12345', 'VFS file content must match payload');
+			assert($result['synced'] === true, $result['message'] ?? 'Multi-file import should succeed');
+			assert($result['destination'] === 'archive (1)');
+			assert($this->vfsFile($fixture['userRoot'], 'archive (1)/one/duplicate.txt')->getContent() === $first);
+			assert($this->vfsFile($fixture['userRoot'], 'archive (1)/two/duplicate.txt')->getContent() === $second);
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
 
-            assert(!file_exists($filePath), 'Source file must be unlinked after streaming into VFS');
-            assert(in_array('task-ubuntu-1', $taskOwnership->syncedTasks, true), 'Task must be marked as synced');
-        } finally {
-            $this->removeDirRecursive($tempDir);
-        }
-    }
+	public function testImportsZeroByteFileAndPreservesEmptySource(): void {
+		$fixture = $this->createFixture(taskId: 'task-empty-1');
+		try {
+			$source = $this->writeSource($fixture, 'empty.bin', '');
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'empty.bin', 0),
+			], 'empty.bin'));
 
-    public function testSyncFileWithCollisionResolution(): void {
-        $fixture = $this->createFixture();
-        $service = $fixture['service'];
-        $userRoot = $fixture['userRoot'];
-        $tempDir = $fixture['tempDir'];
+			assert($result['synced'] === true, $result['message'] ?? 'Zero-byte import should succeed');
+			$file = $this->vfsFile($fixture['userRoot'], 'empty.bin');
+			assert($file->getSize() === 0);
+			assert($file->getContent() === '');
+			assert(file_exists($source));
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
 
-        try {
-            $downloadsFolder = $userRoot->newFolder('Downloads');
-            $existingFile = $downloadsFolder->newFile('archive.tar.gz');
-            $existingFile->setContent('EXISTING-VERSION-1');
+	public function testRetryReusesManifestAfterPartialVfsWrite(): void {
+		$fixture = $this->createFixture(taskId: 'task-retry-1');
+		try {
+			$content = 'retry-me-with-the-complete-payload';
+			$source = $this->writeSource($fixture, 'retry.bin', $content);
+			$task = $this->task($fixture, [$this->taskFile($fixture, 'retry.bin', strlen($content))], 'retry.bin');
+			File::$simulatePartialWriteFailure = true;
+			$first = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+			assert($first['synced'] === false, 'Injected interrupted write must fail the first attempt');
+			$before = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+			$fileId = array_key_first($before['files']);
+			$tempName = $before['files'][$fileId]['tempName'];
+			$tempId = $before['files'][$fileId]['tempId'];
+			assert(is_string($tempId) && $tempId !== '');
 
-            $filePath = $tempDir . DIRECTORY_SEPARATOR . 'archive.tar.gz';
-            file_put_contents($filePath, 'NEW-VERSION-2');
+			$second = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+			assert($second['synced'] === true, $second['message'] ?? 'Retry should complete the import');
+			$after = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+			assert($after['files'][$fileId]['tempName'] === $tempName);
+			assert($after['files'][$fileId]['tempId'] === $tempId);
+			assert($this->vfsFile($fixture['userRoot'], 'retry.bin')->getContent() === $content);
+			assert(file_exists($source));
+		} finally {
+			File::$simulatePartialWriteFailure = false;
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
 
-            $task = [
-                'id' => 'task-collision-1',
-                'name' => 'archive.tar.gz',
-                'finalPath' => $filePath,
-            ];
+	public function testRetryRecoversWhenImportManifestWriteFailsAfterMove(): void {
+		$fixture = $this->createFixture(taskId: 'task-move-retry-1');
+		try {
+			$content = 'recover after the move';
+			$source = $this->writeSource($fixture, 'recover.txt', $content);
+			$task = $this->task($fixture, [$this->taskFile($fixture, 'recover.txt', strlen($content))], 'recover.txt');
+			$interrupted = false;
+			$fixture['tasks']->onUpdate = static function (string $taskId, array $fields) use (&$interrupted): void {
+				if ($interrupted || !isset($fields['import_manifest'])) {
+					return;
+				}
+				$manifest = json_decode($fields['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+				foreach ($manifest['files'] as $file) {
+					if (($file['status'] ?? '') === 'imported') {
+						$interrupted = true;
+						throw new RuntimeException('Simulated process interruption after VFS move');
+					}
+				}
+			};
 
-            $result = $service->syncCompletedTask('bob', $task, 'Downloads');
+			$first = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+			assert($interrupted);
+			assert($first['synced'] === false, 'Manifest persistence interruption must be surfaced');
+			$nodeId = $this->vfsFile($fixture['userRoot'], 'recover.txt')->getId();
+			$fixture['tasks']->onUpdate = null;
 
-            assert($result['synced'] === true, 'Sync should succeed');
-            assert($result['destination'] === 'Downloads/archive.tar (1).gz', 'Collision should create indexed name');
-            assert($result['fileName'] === 'archive.tar (1).gz', 'Reported fileName should be collision-resolved');
+			$second = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+			assert($second['synced'] === true, $second['message'] ?? 'Retry should verify the moved VFS node');
+			assert($this->vfsFile($fixture['userRoot'], 'recover.txt')->getId() === $nodeId);
+			assert($this->vfsFile($fixture['userRoot'], 'recover.txt')->getContent() === $content);
+			assert(file_exists($source));
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
 
-            assert($downloadsFolder->nodeExists('archive.tar.gz'), 'Original file must still exist');
-            assert($downloadsFolder->nodeExists('archive.tar (1).gz'), 'Collision file must exist');
+	public function testDestinationConflictDoesNotOverwriteExistingVfsFile(): void {
+		$fixture = $this->createFixture(taskId: 'task-conflict-1');
+		try {
+			$content = 'download payload';
+			$source = $this->writeSource($fixture, 'planned.txt', $content);
+			$injected = false;
+			$fixture['tasks']->onUpdate = function (string $taskId, array $fields) use (&$injected, $fixture): void {
+				if ($injected || !isset($fields['import_manifest'])) {
+					return;
+				}
+				$manifest = json_decode($fields['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+				$entry = reset($manifest['files']);
+				$name = end($entry['targetSegments']);
+				$conflict = $fixture['userRoot']->newFile((string)$name);
+				$this->putVfsFile($conflict, 'pre-existing user content');
+				$injected = true;
+			};
 
-            /** @var File $orig */
-            $orig = $downloadsFolder->get('archive.tar.gz');
-            assert($orig->getContent() === 'EXISTING-VERSION-1', 'Original file content must be preserved');
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'planned.txt', strlen($content)),
+			], 'planned.txt'));
+			assert($injected);
+			assert($result['synced'] === false);
+			assert($result['error'] === 'destination_conflict');
+			assert($this->vfsFile($fixture['userRoot'], 'planned.txt')->getContent() === 'pre-existing user content');
+			assert(file_exists($source));
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
 
-            /** @var File $collided */
-            $collided = $downloadsFolder->get('archive.tar.gz');
-            $collidedNode = $downloadsFolder->get('archive.tar (1).gz');
-            assert($collidedNode instanceof File);
-            assert($collidedNode->getContent() === 'NEW-VERSION-2', 'Collided file content must match new upload');
+	public function testRejectsSymlinkAsSourceAndDoesNotCopyItsTarget(): void {
+		$fixture = $this->createFixture(taskId: 'task-symlink-1');
+		$outside = $fixture['tempDir'] . DIRECTORY_SEPARATOR . 'outside.txt';
+		try {
+			file_put_contents($outside, 'outside payload');
+			$link = $fixture['sourceLocalDir'] . DIRECTORY_SEPARATOR . 'linked.txt';
+			assert(symlink($outside, $link));
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'linked.txt', strlen('outside payload')),
+			], 'linked.txt'));
 
-            assert(!file_exists($filePath), 'Temporary file must be removed');
-        } finally {
-            $this->removeDirRecursive($tempDir);
-        }
-    }
+			assert($result['synced'] === false);
+			assert($result['error'] === 'source_unavailable');
+			assert(is_link($link));
+			assert(file_get_contents($outside) === 'outside payload');
+			assert(!$fixture['userRoot']->nodeExists('linked.txt'));
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
 
-    public function testRejectsTargetFolderTraversal(): void {
-        $fixture = $this->createFixture();
-        $service = $fixture['service'];
-        $userRoot = $fixture['userRoot'];
-        $tempDir = $fixture['tempDir'];
+	public function testDeleteSourceFilesRemovesOnlyListedRegularFiles(): void {
+		$fixture = $this->createFixture(taskId: 'task-delete-1');
+		try {
+			$selected = $this->writeSource($fixture, 'selected.bin', 'selected');
+			$unselected = $this->writeSource($fixture, 'unselected.bin', 'unselected');
+			$unlisted = $this->writeSource($fixture, 'unlisted.bin', 'keep');
+			$task = $this->task($fixture, [
+				$this->taskFile($fixture, 'selected.bin', 8, true),
+				$this->taskFile($fixture, 'unselected.bin', 10, false),
+			]);
 
-        try {
-            $filePath = $tempDir . DIRECTORY_SEPARATOR . 'exploit.sh';
-            file_put_contents($filePath, '#!/bin/sh');
+			$fixture['service']->deleteSourceFiles($task);
+			assert(!file_exists($selected));
+			assert(!file_exists($unselected), 'Cleanup follows the complete backend manifest, including unselected files');
+			assert(file_exists($unlisted), 'Cleanup must not recurse into unlisted files');
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
 
-            $badTargets = [
-                '../../etc',
-                'Downloads/../../secret',
-                '../..',
-                'a/b/../../../root',
-            ];
+	public function testDeleteSourceFilesLeavesSymlinksAndReportsFailure(): void {
+		$fixture = $this->createFixture(taskId: 'task-delete-link-1');
+		$outside = $fixture['tempDir'] . DIRECTORY_SEPARATOR . 'outside.bin';
+		try {
+			file_put_contents($outside, 'keep outside');
+			$link = $fixture['sourceLocalDir'] . DIRECTORY_SEPARATOR . 'link.bin';
+			assert(symlink($outside, $link));
+			$regular = $this->writeSource($fixture, 'regular.bin', 'remove');
+			$task = $this->task($fixture, [
+				$this->taskFile($fixture, 'link.bin', strlen('keep outside')),
+				$this->taskFile($fixture, 'regular.bin', strlen('remove')),
+			]);
 
-            foreach ($badTargets as $badTarget) {
-                $task = [
-                    'id' => 'task-traversal-' . uniqid(),
-                    'name' => 'exploit.sh',
-                    'finalPath' => $filePath,
-                ];
-
-                $result = $service->syncCompletedTask('attacker', $task, $badTarget);
-
-                assert($result['synced'] === false, "Traversal target '{$badTarget}' must fail sync");
-                assert(
-                    str_contains($result['message'], 'path traversal') || str_contains($result['error'] ?? '', 'path traversal'),
-                    "Error message must indicate path traversal rejection for '{$badTarget}'"
-                );
-            }
-
-            assert(!$userRoot->nodeExists('exploit.sh'), 'Exploit file must not be written to root');
-        } finally {
-            $this->removeDirRecursive($tempDir);
-        }
-    }
-
-    public function testRejectsTargetFolderNullBytes(): void {
-        $fixture = $this->createFixture();
-        $service = $fixture['service'];
-        $tempDir = $fixture['tempDir'];
-
-        try {
-            $filePath = $tempDir . DIRECTORY_SEPARATOR . 'test.txt';
-            file_put_contents($filePath, 'safe');
-
-            $task = [
-                'id' => 'task-null-1',
-                'name' => 'test.txt',
-                'finalPath' => $filePath,
-            ];
-
-            $result = $service->syncCompletedTask('user', $task, "Downloads\0/secret");
-
-            assert($result['synced'] === false, 'Null byte target must be rejected');
-            assert(str_contains($result['message'], 'null byte'), 'Message must indicate null byte detection');
-        } finally {
-            $this->removeDirRecursive($tempDir);
-        }
-    }
-
-    public function testRejectsSourcePathOutsideAllowedRoot(): void {
-        $fixture = $this->createFixture();
-        $service = $fixture['service'];
-        $userRoot = $fixture['userRoot'];
-        $tempDir = $fixture['tempDir'];
-
-        $outsideDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nd_outside_' . uniqid('', true);
-        mkdir($outsideDir, 0777, true);
-
-        try {
-            $outsideFile = $outsideDir . DIRECTORY_SEPARATOR . 'sensitive.conf';
-            file_put_contents($outsideFile, 'DB_PASSWORD=secret');
-
-            $task = [
-                'id' => 'task-outside-1',
-                'name' => 'sensitive.conf',
-                'finalPath' => $outsideFile,
-            ];
-
-            $result = $service->syncCompletedTask('user', $task, 'Downloads');
-
-            assert($result['synced'] === false, 'File outside download root must not be synced');
-            assert(file_exists($outsideFile), 'Outside file must not be modified or deleted');
-            assert(!$userRoot->nodeExists('Downloads'), 'Nothing should be written to Downloads');
-        } finally {
-            $this->removeDirRecursive($tempDir);
-            $this->removeDirRecursive($outsideDir);
-        }
-    }
-
-    public function testSyncRecursiveDirectory(): void {
-        $fixture = $this->createFixture();
-        $service = $fixture['service'];
-        $userRoot = $fixture['userRoot'];
-        $tempDir = $fixture['tempDir'];
-
-        try {
-            $stagingDir = $tempDir . DIRECTORY_SEPARATOR . 'MyDataset';
-            mkdir($stagingDir . DIRECTORY_SEPARATOR . 'nested', 0777, true);
-            file_put_contents($stagingDir . DIRECTORY_SEPARATOR . 'nested' . DIRECTORY_SEPARATOR . 'data.csv', 'id,val\n1,100');
-            file_put_contents($stagingDir . DIRECTORY_SEPARATOR . 'readme.txt', 'Dataset info');
-
-            $task = [
-                'id' => 'task-dir-1',
-                'name' => 'MyDataset',
-                'finalPath' => $stagingDir,
-            ];
-
-            $result = $service->syncCompletedTask('alice', $task, 'Datasets');
-
-            assert($result['synced'] === true, 'Directory sync should succeed');
-            assert($userRoot->nodeExists('Datasets'), 'Datasets folder must exist');
-
-            /** @var Folder $datasets */
-            $datasets = $userRoot->get('Datasets');
-            assert($datasets->nodeExists('MyDataset'), 'MyDataset folder must exist in VFS');
-
-            /** @var Folder $myDataset */
-            $myDataset = $datasets->get('MyDataset');
-            assert($myDataset->nodeExists('nested'), 'nested subfolder must exist');
-            assert($myDataset->nodeExists('readme.txt'), 'readme.txt must exist');
-
-            /** @var Folder $nested */
-            $nested = $myDataset->get('nested');
-            assert($nested->nodeExists('data.csv'), 'data.csv must exist in nested folder');
-
-            /** @var File $csv */
-            $csv = $nested->get('data.csv');
-            assert(str_contains($csv->getContent(), 'id,val'), 'CSV content must match');
-
-            assert(!file_exists($stagingDir), 'Staging directory must be removed after sync');
-        } finally {
-            $this->removeDirRecursive($tempDir);
-        }
-    }
+			try {
+				$fixture['service']->deleteSourceFiles($task);
+				throw new \Exception('Expected unsafe symlink cleanup to fail');
+			} catch (RuntimeException $e) {
+				assert(str_contains($e->getMessage(), 'Source cleanup failed'));
+			}
+			assert(is_link($link));
+			assert(file_get_contents($outside) === 'keep outside');
+			assert(!file_exists($regular));
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
 }
