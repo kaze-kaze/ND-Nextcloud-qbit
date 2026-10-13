@@ -148,6 +148,14 @@ namespace OCP\Files {
                 throw new \RuntimeException("Node not found by id: {$id}");
             }
 
+            public function getFirstNodeById(int $id): ?Node {
+                try {
+                    return $this->getById($id);
+                } catch (\RuntimeException) {
+                    return null;
+                }
+            }
+
             public function getChildren(): array {
                 return $this->children;
             }

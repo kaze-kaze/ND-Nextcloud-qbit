@@ -307,6 +307,7 @@ class TaskService {
                 'sourceDir' => $record['source_dir'], 'backendInstance' => $record['backend_instance'], 'files' => $files,
             ]);
         }
+        $this->storage->deleteImportLeftovers($record);
         $this->tasks->deleteTask($record['task_id']);
     }
 

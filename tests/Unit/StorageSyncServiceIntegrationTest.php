@@ -148,39 +148,6 @@ class StorageSyncServiceIntegrationTest {
 		fclose($stream);
 	}
 
-	public function testPaddingFilesListedByTheDownloaderAreNotImported(): void {
-		$fixture = $this->createFixture(taskId: 'task-padding-1');
-		try {
-			$this->writeSource($fixture, 'bundle/a.bin', 'first');
-			$this->writeSource($fixture, 'bundle/.pad/3', "\0\0\0");
-			$this->writeSource($fixture, 'bundle/b.bin', 'second');
-			$bitComet = '_____padding_file_0_如果您看到此文件，请升级到BitComet(比特彗星)0.85或以上版本____';
-			$this->writeSource($fixture, 'bundle/' . $bitComet, "\0\0");
-			$padding = $this->taskFile($fixture, 'bundle/.pad/3', 3);
-			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
-				$this->taskFile($fixture, 'bundle/a.bin', 5),
-				$padding,
-				$this->taskFile($fixture, 'bundle/b.bin', 6),
-				$padding,
-				$this->taskFile($fixture, 'bundle/' . $bitComet, 2),
-			], 'bundle'));
-
-			assert($result['synced'] === true, $result['message'] ?? 'Import with padding entries should succeed');
-			assert($this->vfsFile($fixture['userRoot'], 'bundle/a.bin')->getContent() === 'first');
-			assert($this->vfsFile($fixture['userRoot'], 'bundle/b.bin')->getContent() === 'second');
-			assert(!$this->vfsFolderHas($fixture['userRoot'], 'bundle', '.pad'));
-			assert(!$this->vfsFolderHas($fixture['userRoot'], 'bundle', $bitComet));
-		} finally {
-			$this->removeDirRecursive($fixture['tempDir']);
-		}
-	}
-
-	private function vfsFolderHas(Folder $root, string $folder, string $name): bool {
-		$node = $root->get($folder);
-		assert($node instanceof Folder);
-		return $node->nodeExists($name);
-	}
-
 	public function testImportsIntoUserRootAndKeepsSource(): void {
 		$fixture = $this->createFixture();
 		try {
@@ -344,9 +311,21 @@ class StorageSyncServiceIntegrationTest {
 			$content = 'partially imported payload';
 			$this->writeSource($fixture, 'bundle/nested/file.txt', $content);
 			$task = $this->task($fixture, [$this->taskFile($fixture, 'bundle/nested/file.txt', strlen($content))], 'bundle');
-			File::$simulatePartialWriteFailure = true;
+			// Crash right after the temporary file was fully written, before it is moved into place.
+			$interrupted = false;
+			$fixture['tasks']->onUpdate = static function (string $taskId, array $fields) use (&$interrupted): void {
+				if ($interrupted || !isset($fields['import_manifest'])) {
+					return;
+				}
+				$journal = json_decode($fields['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+				if ((reset($journal['files'])['status'] ?? '') === 'written') {
+					$interrupted = true;
+					throw new RuntimeException('Simulated interruption after writing the temporary file');
+				}
+			};
 			$first = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
-			assert($first['synced'] === false);
+			$fixture['tasks']->onUpdate = null;
+			assert($interrupted && $first['synced'] === false);
 			$manifest = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
 			$entry = reset($manifest['files']);
 			assert($entry['tempId'] !== null && $entry['status'] === 'failed');
@@ -364,7 +343,7 @@ class StorageSyncServiceIntegrationTest {
 			assert($after['rootName'] === $manifest['rootName']);
 			assert(reset($after['files'])['tempId'] === $entry['tempId']);
 		} finally {
-			File::$simulatePartialWriteFailure = false;
+			$fixture['tasks']->onUpdate = null;
 			$this->removeDirRecursive($fixture['tempDir']);
 		}
 	}
@@ -387,7 +366,7 @@ class StorageSyncServiceIntegrationTest {
 		}
 	}
 
-	public function testRetryReusesManifestAfterPartialVfsWrite(): void {
+	public function testPartialVfsWriteRemovesTemporaryFileAndRetryCompletes(): void {
 		$fixture = $this->createFixture(taskId: 'task-retry-1');
 		try {
 			$content = 'retry-me-with-the-complete-payload';
@@ -399,14 +378,16 @@ class StorageSyncServiceIntegrationTest {
 			$before = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
 			$fileId = array_key_first($before['files']);
 			$tempName = $before['files'][$fileId]['tempName'];
-			$tempId = $before['files'][$fileId]['tempId'];
-			assert(is_string($tempId) && $tempId !== '');
+			assert($before['files'][$fileId]['tempId'] === null, 'A partially written temporary file is removed');
+			assert($before['files'][$fileId]['status'] === 'failed');
+			assert(!$fixture['userRoot']->nodeExists($tempName), 'No hidden partial file may keep occupying quota');
 
 			$second = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
 			assert($second['synced'] === true, $second['message'] ?? 'Retry should complete the import');
 			$after = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
 			assert($after['files'][$fileId]['tempName'] === $tempName);
-			assert($after['files'][$fileId]['tempId'] === $tempId);
+			assert($after['files'][$fileId]['status'] === 'imported');
+			assert(!$fixture['userRoot']->nodeExists($tempName));
 			assert($this->vfsFile($fixture['userRoot'], 'retry.bin')->getContent() === $content);
 			assert(file_exists($source));
 		} finally {
@@ -546,6 +527,204 @@ class StorageSyncServiceIntegrationTest {
 			assert(file_get_contents($outside) === 'keep outside');
 			assert(!file_exists($regular));
 		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	public function testDeleteSourceFilesTreatsMissingTaskDirectoryAsAlreadyClean(): void {
+		$fixture = $this->createFixture(taskId: 'task-delete-missing-1');
+		try {
+			$this->removeDirRecursive($fixture['sourceLocalDir']);
+			$fixture['service']->deleteSourceFiles($this->task($fixture, [
+				$this->taskFile($fixture, 'never-written.bin', 4, true, false),
+				// A finished empty file proves no data either.
+				$this->taskFile($fixture, 'empty.bin', 0),
+			]));
+			assert(!file_exists($fixture['sourceLocalDir']));
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	public function testDeleteSourceFilesDistinguishesDeniedAccessFromMissingFiles(): void {
+		foreach ([0000, 0400] as $mode) {
+			$fixture = $this->createFixture(taskId: 'task-delete-permission');
+			$directory = $fixture['sourceLocalDir'] . '/restricted';
+			try {
+				$source = $this->writeSource($fixture, 'restricted/payload.bin', 'keep until accessible');
+				$task = $this->task($fixture, [
+					$this->taskFile($fixture, 'restricted/payload.bin', 21),
+					$this->taskFile($fixture, 'never-created/payload.bin', 4, true, false),
+				]);
+				assert(chmod($directory, $mode));
+				clearstatcache();
+				assert(@lstat($source) === false, 'Run permission regressions as an unprivileged user');
+				try {
+					$fixture['service']->deleteSourceFiles($task);
+					throw new \Exception('Expected inaccessible source cleanup to fail');
+				} catch (RuntimeException $e) {
+					assert(str_contains($e->getMessage(), 'Source cleanup failed'));
+				}
+				assert(chmod($directory, 0700));
+				assert(file_get_contents($source) === 'keep until accessible');
+				$fixture['service']->deleteSourceFiles($task);
+				assert(!file_exists($source));
+			} finally {
+				chmod($directory, 0700);
+				$this->removeDirRecursive($fixture['tempDir']);
+			}
+		}
+	}
+
+	public function testDeleteSourceFilesFailsWhenCompletedDataIsUnreachable(): void {
+		$fixture = $this->createFixture(taskId: 'task-delete-unreachable-1');
+		try {
+			// For example an unmounted staging volume: the downloader reported finished data.
+			$this->removeDirRecursive($fixture['sourceLocalDir']);
+			try {
+				$fixture['service']->deleteSourceFiles($this->task($fixture, [
+					$this->taskFile($fixture, 'finished.bin', 4),
+				]));
+				throw new \Exception('Expected cleanup of unreachable completed data to fail');
+			} catch (RuntimeException $e) {
+				assert(str_contains($e->getMessage(), 'Source cleanup failed'));
+			}
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	public function testPaddingFilesListedByTheDownloaderAreNotImported(): void {
+		$fixture = $this->createFixture(taskId: 'task-padding-1');
+		try {
+			$this->writeSource($fixture, 'bundle/a.bin', 'first');
+			$this->writeSource($fixture, 'bundle/.pad/3', "\0\0\0");
+			$this->writeSource($fixture, 'bundle/b.bin', 'second');
+			$bitComet = '_____padding_file_0_如果您看到此文件，请升级到BitComet(比特彗星)0.85或以上版本____';
+			$this->writeSource($fixture, 'bundle/' . $bitComet, "\0\0");
+			$padding = $this->taskFile($fixture, 'bundle/.pad/3', 3);
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'bundle/a.bin', 5),
+				$padding,
+				$this->taskFile($fixture, 'bundle/b.bin', 6),
+				$padding,
+				$this->taskFile($fixture, 'bundle/' . $bitComet, 2),
+			], 'bundle'));
+
+			assert($result['synced'] === true, $result['message'] ?? 'Import with padding entries should succeed');
+			assert($this->vfsFile($fixture['userRoot'], 'bundle/a.bin')->getContent() === 'first');
+			assert($this->vfsFile($fixture['userRoot'], 'bundle/b.bin')->getContent() === 'second');
+			assert(!$this->vfsFolderHas($fixture['userRoot'], 'bundle', '.pad'));
+			assert(!$this->vfsFolderHas($fixture['userRoot'], 'bundle', $bitComet));
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	private function vfsFolderHas(Folder $root, string $folder, string $name): bool {
+		$node = $root->get($folder);
+		assert($node instanceof Folder);
+		return $node->nodeExists($name);
+	}
+
+	public function testDeleteSourceFilesSkipsEntriesThatNameNoStagedFile(): void {
+		$fixture = $this->createFixture(taskId: 'task-delete-placeholder-1');
+		try {
+			$staged = $this->writeSource($fixture, 'staged.bin', 'remove me');
+			$fixture['service']->deleteSourceFiles($this->task($fixture, [
+				['path' => '[METADATA]' . str_repeat('a', 40), 'relativePath' => '[METADATA]' . str_repeat('a', 40), 'size' => 0],
+				['path' => '', 'relativePath' => '', 'size' => 0],
+				$this->taskFile($fixture, 'staged.bin', 9),
+			]));
+			assert(!file_exists($staged));
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	public function testDeleteImportLeftoversRemovesUnfinishedTemporaryFileOnly(): void {
+		$fixture = $this->createFixture(taskId: 'task-leftover-1');
+		try {
+			$this->writeSource($fixture, 'pending.bin', 'pending payload');
+			$interrupted = false;
+			$fixture['tasks']->onUpdate = static function (string $taskId, array $fields) use (&$interrupted): void {
+				if ($interrupted || !isset($fields['import_manifest'])) {
+					return;
+				}
+				$journal = json_decode($fields['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+				if ((reset($journal['files'])['status'] ?? '') === 'written') {
+					$interrupted = true;
+					throw new RuntimeException('Simulated interruption before moving the temporary file');
+				}
+			};
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'pending.bin', strlen('pending payload')),
+			], 'pending.bin'));
+			$fixture['tasks']->onUpdate = null;
+			assert($interrupted && $result['synced'] === false);
+			$journal = json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+			$entry = reset($journal['files']);
+			assert($fixture['userRoot']->nodeExists($entry['tempName']));
+			$this->putVfsFile($fixture['userRoot']->newFile('keep.bin'), 'user file');
+
+			$fixture['service']->deleteImportLeftovers($fixture['tasks']->records[$fixture['taskId']]);
+
+			assert(!$fixture['userRoot']->nodeExists($entry['tempName']));
+			assert($this->vfsFile($fixture['userRoot'], 'keep.bin')->getContent() === 'user file');
+		} finally {
+			$fixture['tasks']->onUpdate = null;
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	public function testDeleteImportLeftoversKeepsCompletedImports(): void {
+		$fixture = $this->createFixture(taskId: 'task-leftover-2');
+		try {
+			$this->writeSource($fixture, 'done.bin', 'done payload');
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'done.bin', strlen('done payload')),
+			], 'done.bin'));
+			assert($result['synced'] === true);
+
+			$fixture['service']->deleteImportLeftovers($fixture['tasks']->records[$fixture['taskId']]);
+
+			assert($this->vfsFile($fixture['userRoot'], 'done.bin')->getContent() === 'done payload');
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	public function testPermissionChangeAfterPlanningDoesNotBlockRetry(): void {
+		$fixture = $this->createFixture(taskId: 'task-chmod-1');
+		try {
+			$content = 'payload whose permissions get fixed';
+			$source = $this->writeSource($fixture, 'chmod.bin', $content);
+			$task = $this->task($fixture, [$this->taskFile($fixture, 'chmod.bin', strlen($content))], 'chmod.bin');
+			$interrupted = false;
+			$fixture['tasks']->onUpdate = static function (string $taskId, array $fields) use (&$interrupted): void {
+				if ($interrupted || !isset($fields['import_manifest'])) {
+					return;
+				}
+				$interrupted = true;
+				throw new RuntimeException('Simulated failure right after planning');
+			};
+			$first = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+			$fixture['tasks']->onUpdate = null;
+			assert($interrupted && $first['synced'] === false);
+
+			// chmod changes ctime but neither content nor identity.
+			sleep(1);
+			clearstatcache(true, $source);
+			$ctimeBefore = filectime($source);
+			chmod($source, 0640);
+			clearstatcache(true, $source);
+			assert(filectime($source) !== $ctimeBefore);
+
+			$second = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+			assert($second['synced'] === true, $second['message'] ?? 'Retry should survive a permission change');
+			assert($this->vfsFile($fixture['userRoot'], 'chmod.bin')->getContent() === $content);
+		} finally {
+			$fixture['tasks']->onUpdate = null;
 			$this->removeDirRecursive($fixture['tempDir']);
 		}
 	}

@@ -124,6 +124,17 @@ class StorageSyncService {
             if ($manifest !== null && $taskId !== '' && $activeFileId !== null
                 && isset($manifest['files'][$activeFileId])
                 && ($manifest['files'][$activeFileId]['status'] ?? '') !== 'imported') {
+                if (($manifest['files'][$activeFileId]['status'] ?? '') === 'writing') {
+                    // A partially written temporary file has no resume value (copies restart from the
+                    // beginning) and would otherwise keep occupying the user's quota.
+                    try {
+                        if ($this->deleteTempFile($this->rootFolder->getUserFolder($userId), $manifest['files'][$activeFileId])) {
+                            $manifest['files'][$activeFileId]['tempId'] = null;
+                        }
+                    } catch (Throwable) {
+                        // Keep the original failure; a later retry or task removal cleans up again.
+                    }
+                }
                 $manifest['files'][$activeFileId]['status'] = 'failed';
                 unset($manifest['files'][$activeFileId]['lastError']);
                 try {
@@ -166,7 +177,18 @@ class StorageSyncService {
                 throw new RuntimeException('Task ownership record is missing');
             }
 
-            $context = $this->getTaskContext($taskMeta['user_id'], $task);
+            $context = $this->getTaskContext($taskMeta['user_id'], $task, false);
+            if (!$context['sourceExists']) {
+                // A missing directory means nothing was staged, unless the downloader reported completed
+                // data: then the directory is unreachable (unmounted or not permitted), not missing.
+                foreach ($task['files'] as $file) {
+                    if (is_array($file) && $this->isTruthyFlag($file['completed'] ?? null)
+                        && is_numeric($file['size'] ?? null) && (int)$file['size'] > 0) {
+                        throw new RuntimeException('Task source directory is unavailable');
+                    }
+                }
+                return;
+            }
             $sourceRoot = realpath($context['sourceLocalDir']);
             if ($sourceRoot === false) {
                 throw new RuntimeException('Task source directory is unavailable');
@@ -179,6 +201,12 @@ class StorageSyncService {
                         throw new RuntimeException('Invalid task file entry');
                     }
                     $descriptor = $this->getFileDescriptor($file, $context, false);
+                } catch (Throwable) {
+                    // Entries that do not name a file inside the task directory (for example aria2's
+                    // "[METADATA]" placeholder or an unnamed failed download) were never staged here.
+                    continue;
+                }
+                try {
                     $backendPath = $descriptor['backendPath'];
                     if (isset($seen[$backendPath])) {
                         continue;
@@ -225,6 +253,27 @@ class StorageSyncService {
         }
     }
 
+    /**
+     * Best-effort removal of unfinished temporary import files recorded in a task's import plan,
+     * used when the task is removed or forgotten. Completed imports are never touched.
+     */
+    public function deleteImportLeftovers(array $record): void {
+        try {
+            $manifest = $this->decodeManifest($record['import_manifest'] ?? null);
+            if ($manifest === null || !is_array($manifest['files'] ?? null) || !is_string($record['user_id'] ?? null)) {
+                return;
+            }
+            $userFolder = $this->rootFolder->getUserFolder($record['user_id']);
+            foreach ($manifest['files'] as $entry) {
+                if (is_array($entry) && ($entry['status'] ?? '') !== 'imported') {
+                    $this->deleteTempFile($userFolder, $entry);
+                }
+            }
+        } catch (Throwable) {
+            // Leftover cleanup must never block removing a task.
+        }
+    }
+
     /** Rescans a user storage path for compatibility with existing callers. */
     public function scanPath(string $userId, string $targetFolder = ''): array {
         try {
@@ -247,7 +296,7 @@ class StorageSyncService {
         }
     }
 
-    private function getTaskContext(string $userId, array $task): array {
+    private function getTaskContext(string $userId, array $task, bool $requireSourceDir = true): array {
         $taskId = $task['id'] ?? null;
         $downloader = $task['downloader'] ?? null;
         $instanceId = $task['backendInstance'] ?? $task['backend_instance'] ?? null;
@@ -284,12 +333,16 @@ class StorageSyncService {
 
         $this->pathMapper->assertDirectory($localDir);
         $sourceLocalDir = $this->pathMapper->backendToLocalPath($sourceDir, $downloadDir, $localDir);
-        $this->pathMapper->assertDirectory($sourceLocalDir);
-        $realLocalDir = realpath($localDir);
-        $realSourceDir = realpath($sourceLocalDir);
-        if ($realLocalDir === false || $realSourceDir === false
-            || !$this->pathMapper->isWithin($realSourceDir, $realLocalDir) || $realSourceDir === $realLocalDir) {
-            throw new RuntimeException('Task source directory is outside its configured mount');
+        // Symlinked components still fail here; only a missing directory is tolerated when allowed.
+        $sourceExists = $requireSourceDir || $this->pathMapper->assertNoSymlinkComponents($sourceLocalDir, false) !== null;
+        if ($sourceExists) {
+            $this->pathMapper->assertDirectory($sourceLocalDir);
+            $realLocalDir = realpath($localDir);
+            $realSourceDir = realpath($sourceLocalDir);
+            if ($realLocalDir === false || $realSourceDir === false
+                || !$this->pathMapper->isWithin($realSourceDir, $realLocalDir) || $realSourceDir === $realLocalDir) {
+                throw new RuntimeException('Task source directory is outside its configured mount');
+            }
         }
 
         return [
@@ -300,6 +353,7 @@ class StorageSyncService {
             'localDir' => $localDir,
             'sourceDir' => $sourceDir,
             'sourceLocalDir' => $sourceLocalDir,
+            'sourceExists' => $sourceExists,
             'taskMeta' => $taskMeta,
         ];
     }
@@ -533,6 +587,9 @@ class StorageSyncService {
 
         if (($entry['status'] ?? '') === 'imported') {
             [$parent, $name] = $this->resolveFileParent($userFolder, $targetFolder, $manifest, $entry, false);
+            if ($parent === null) {
+                throw new RuntimeException('Imported destination was removed or changed');
+            }
             $node = $parent->nodeExists($name) ? $parent->get($name) : null;
             if (!$node instanceof File || !$this->sameNodeId($node, $entry['destinationId'] ?? null)) {
                 throw new RuntimeException('Imported destination was removed or changed');
@@ -561,6 +618,8 @@ class StorageSyncService {
         $expectedHash = (string)$entry['source']['sha256'];
 
         if (!$this->fileHasExpectedContent($tempFile, $expectedSize, $expectedHash)) {
+            // In-memory marker so a failure below removes the incomplete temporary file.
+            $entry['status'] = 'writing';
             $backend = $this->config->getBackend($manifest['task']['downloader']);
             $descriptor = [
                 'localPath' => $this->pathMapper->backendToLocalPath(
@@ -628,6 +687,39 @@ class StorageSyncService {
             return $candidate;
         }
         throw new RuntimeException('Unable to reserve a temporary storage file');
+    }
+
+    /** Deletes the temporary file recorded for an import plan entry, verifying its identity and name. */
+    private function deleteTempFile(Folder $userFolder, array $entry): bool {
+        $tempId = $entry['tempId'] ?? null;
+        $tempName = $entry['tempName'] ?? null;
+        if ($tempId === null || !is_string($tempName) || !preg_match('/^\.nddownloader-[a-f0-9]{32}\.tmp$/D', $tempName)) {
+            return false;
+        }
+        try {
+            $node = $this->findNodeById($userFolder, (string)$tempId);
+            if (!$node instanceof File || basename($node->getPath()) !== $tempName) {
+                return false;
+            }
+            $node->delete();
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    private function findNodeById(Folder $folder, string $id): ?Node {
+        if (!preg_match('/^[1-9][0-9]*$/D', $id)) {
+            return null;
+        }
+        if (method_exists($folder, 'getFirstNodeById')) {
+            return $folder->getFirstNodeById((int)$id);
+        }
+        $nodes = $folder->getById((int)$id);
+        if (is_array($nodes)) {
+            return $nodes[0] ?? null;
+        }
+        return $nodes instanceof Node ? $nodes : null;
     }
 
     private function writeSourceToVfs(string $sourcePath, File $destination, array $expectedStat): void {
@@ -940,8 +1032,12 @@ class StorageSyncService {
         return $folder === '' ? $path : $folder . '/' . $path;
     }
 
+    /**
+     * Identity of a source file. ctime is deliberately excluded: permission fixes (chmod/chown)
+     * change it without touching content, and content itself is verified by SHA-256.
+     */
     private function statIdentity(array $stat): array {
-        foreach (['dev', 'ino', 'size', 'mtime', 'ctime'] as $key) {
+        foreach (['dev', 'ino', 'size', 'mtime'] as $key) {
             if (!array_key_exists($key, $stat)) {
                 throw new RuntimeException('Unable to verify source file identity');
             }
@@ -951,7 +1047,6 @@ class StorageSyncService {
             'ino' => (string)$stat['ino'],
             'size' => (int)$stat['size'],
             'mtime' => (string)$stat['mtime'],
-            'ctime' => (string)$stat['ctime'],
         ];
     }
 
@@ -994,7 +1089,7 @@ class StorageSyncService {
 
     private function classifyFailure(Throwable $error): array {
         $probe = strtolower(get_class($error) . ' ' . $error->getMessage());
-        if (preg_match('/quota|not enough space|no space left|storage full|not_enough_space/', $probe)) {
+        if (preg_match('/quota|not enough space|notenoughspace|no space left|storage full|not_enough_space/', $probe)) {
             return [
                 'reason' => 'quota_exceeded',
                 'detail' => 'quota or storage capacity limit',

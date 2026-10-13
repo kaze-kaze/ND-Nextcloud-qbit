@@ -423,6 +423,7 @@ class TaskServiceTest {
         assert($fixture['repository']->getTask($record['task_id']) === null);
         assert(count($fixture['storage']->deletedSources) === 1);
         assert($fixture['storage']->deletedSources[0]['files'][0]['relativePath'] === 'example.bin');
+        assert($fixture['storage']->leftoverCleanups === [$record['task_id']]);
     }
 
     public function testDeleteFilesIsRejectedWhenNoSourceManifestExists(): void {
@@ -749,6 +750,13 @@ class TaskServiceTestStorage extends StorageSyncService {
     public function deleteSourceFiles(array $task): void {
         $this->deletedSources[] = $task;
     }
+
+    public array $leftoverCleanups = [];
+
+    public function deleteImportLeftovers(array $record): void {
+        $this->leftoverCleanups[] = $record['task_id'];
+    }
+
 }
 
 class TaskServiceTestLockingProvider implements ILockingProvider {

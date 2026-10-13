@@ -77,7 +77,13 @@ class DownloadPathMapper {
             $stat = @lstat($current);
             if ($stat === false) {
                 if (!$mustExist) {
-                    return null;
+                    // lstat also fails on denied access: confirm absence in an accessible parent.
+                    $parent = dirname($current);
+                    $entries = is_executable($parent) ? @scandir($parent, SCANDIR_SORT_NONE) : false;
+                    if (is_array($entries) && !in_array($segment, $entries, true)) {
+                        return null;
+                    }
+                    throw new RuntimeException('Unable to inspect download path');
                 }
                 throw new RuntimeException('Download path does not exist');
             }
