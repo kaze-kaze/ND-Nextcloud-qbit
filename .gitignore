@@ -17,6 +17,7 @@ Thumbs.db
 /dist/
 /.playwright-cli/
 /output/playwright/
+/.omc/
 
 # Scratch & test scripts
 scratch/
