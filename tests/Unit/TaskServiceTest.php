@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace OCA\NdDownloaderQbit\Tests\Unit;
 
 use OCA\NdDownloaderQbit\Downloader\DownloaderInterface;
+use OCA\NdDownloaderQbit\Downloader\DownloaderRejectedException;
 use OCA\NdDownloaderQbit\Downloader\DuplicateDownloadException;
 use OCA\NdDownloaderQbit\Service\DownloaderConfig;
 use OCA\NdDownloaderQbit\Service\DownloaderRegistry;
@@ -128,6 +129,34 @@ class TaskServiceTest {
             assert($e->getMessage() === 'Invalid file name');
         }
         assert($fixture['repository']->getUserTasks('alice') === []);
+    }
+
+    public function testRejectedSubmissionRemovesLocalRecordAndReportsReason(): void {
+        $fixture = $this->createFixture();
+        $fixture['aria2']->submitException = new DownloaderRejectedException('aria2 authentication failed');
+        $jobsBefore = count($fixture['jobs']->jobs);
+
+        $error = $this->expectTaskException(
+            fn () => $fixture['service']->create('alice', ['kind' => 'magnet', 'magnet' => self::MAGNET]),
+            502
+        );
+
+        assert($error->getMessage() === 'aria2 authentication failed');
+        assert($fixture['repository']->getUserTasks('alice') === []);
+        assert(count($fixture['jobs']->jobs) === $jobsBefore);
+    }
+
+    public function testAmbiguousSubmissionFailureKeepsRecordForReconciliation(): void {
+        $fixture = $this->createFixture();
+        $fixture['aria2']->submitException = new RuntimeException('Connection reset after the request was sent');
+
+        $task = $fixture['service']->create('alice', ['kind' => 'magnet', 'magnet' => self::MAGNET]);
+
+        $records = $fixture['repository']->getUserTasks('alice');
+        assert(count($records) === 1);
+        assert($records[0]['task_id'] === $task['id']);
+        assert(str_contains($records[0]['import_error'], 'Submission not confirmed'));
+        assert(end($fixture['jobs']->jobs)['arguments'] === ['taskId' => $task['id']]);
     }
 
     public function testRoutesBothBackendsAndChangingDefaultLeavesExistingTaskPinned(): void {
@@ -603,6 +632,7 @@ class TaskServiceTestDownloader implements DownloaderInterface {
     public ?string $lastSubmittedBackendId = null;
     public bool $keepAfterRemove = false;
     public ?RuntimeException $removeException = null;
+    public ?\Throwable $submitException = null;
 
     private int $nextId = 0;
 
@@ -639,6 +669,9 @@ class TaskServiceTestDownloader implements DownloaderInterface {
         $this->lastSubmitted = ['input' => $input, 'saveDir' => $saveDir, 'reference' => $reference];
         if ($this->duplicateBackendId !== null) {
             throw new DuplicateDownloadException($this->duplicateBackendId);
+        }
+        if ($this->submitException !== null) {
+            throw $this->submitException;
         }
 
         $backendId = $this->id . '-remote-' . ++$this->nextId;

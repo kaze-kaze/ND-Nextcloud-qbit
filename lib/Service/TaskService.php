@@ -7,6 +7,7 @@ namespace OCA\NdDownloaderQbit\Service;
 use InvalidArgumentException;
 use OCA\NdDownloaderQbit\BackgroundJob\ImportTaskJob;
 use OCA\NdDownloaderQbit\Downloader\DownloaderInterface;
+use OCA\NdDownloaderQbit\Downloader\DownloaderRejectedException;
 use OCA\NdDownloaderQbit\Downloader\DuplicateDownloadException;
 use OCP\BackgroundJob\IJobList;
 use OCP\Files\Folder;
@@ -61,16 +62,6 @@ class TaskService {
             $this->tasks->createTask($record);
             try {
                 $submission = $client->submit($prepared, $sourceDir, $reference);
-                if (!empty($submission['backendId'])) {
-                    $remote = $client->fetchTask((string)$submission['backendId']);
-                    if ($remote !== null) {
-                        if (!$this->usesAssignedDirectory($record, $remote)) {
-                            throw new TaskException('Downloader task does not use the assigned directory');
-                        }
-                        $this->bindBackend($record, (string)$submission['backendId']);
-                        $record['backend_id'] = (string)$submission['backendId'];
-                    }
-                }
             } catch (DuplicateDownloadException $e) {
                 $this->tasks->deleteTask($id);
                 $existing = $this->tasks->findByBackend($downloader, $settings['instanceId'], $e->getBackendId());
@@ -81,6 +72,30 @@ class TaskService {
             } catch (InvalidArgumentException $e) {
                 $this->tasks->deleteTask($id);
                 throw $e;
+            } catch (DownloaderRejectedException $e) {
+                // The downloader refused the request or was never reached, so no remote task exists.
+                $this->tasks->deleteTask($id);
+                $reason = $this->safeError($e);
+                $this->logger->warning('Downloader rejected a submission', ['app' => 'nddownloader_qbit', 'task' => $id, 'reason' => $reason]);
+                throw new TaskException($reason, 502);
+            } catch (\Throwable $e) {
+                $this->logger->warning('Downloader submission could not be confirmed', ['app' => 'nddownloader_qbit', 'task' => $id]);
+                $this->tasks->updateTask($id, ['import_error' => 'Submission not confirmed; checking the downloader before retrying']);
+                $this->jobs->add(ImportTaskJob::class, ['taskId' => $id]);
+                return $this->get($userId, $id);
+            }
+            // The downloader accepted the submission; failures from here on leave the task for reconciliation.
+            try {
+                if (!empty($submission['backendId'])) {
+                    $remote = $client->fetchTask((string)$submission['backendId']);
+                    if ($remote !== null) {
+                        if (!$this->usesAssignedDirectory($record, $remote)) {
+                            throw new TaskException('Downloader task does not use the assigned directory');
+                        }
+                        $this->bindBackend($record, (string)$submission['backendId']);
+                        $record['backend_id'] = (string)$submission['backendId'];
+                    }
+                }
             } catch (\Throwable $e) {
                 $this->logger->warning('Downloader submission could not be confirmed', ['app' => 'nddownloader_qbit', 'task' => $id]);
                 $this->tasks->updateTask($id, ['import_error' => 'Submission not confirmed; checking the downloader before retrying']);

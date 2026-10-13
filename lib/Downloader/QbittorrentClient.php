@@ -49,33 +49,40 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 		$metadata = null;
 		$source = null;
 
-		if ($kind === 'magnet') {
-			$source = $input['magnet'] ?? null;
-			if (!is_string($source)) {
-				throw new InvalidArgumentException('A magnet URI is required');
+		// Nothing has been submitted until torrents/add is sent, so every failure here is definite.
+		try {
+			if ($kind === 'magnet') {
+				$source = $input['magnet'] ?? null;
+				if (!is_string($source)) {
+					throw new InvalidArgumentException('A magnet URI is required');
+				}
+				$metadata = TorrentInput::parseMagnet($source);
+			} elseif ($kind === 'torrent') {
+				$base64 = $input['torrent'] ?? null;
+				if (!is_string($base64)) {
+					throw new InvalidArgumentException('Base64 torrent data is required');
+				}
+				$metadata = TorrentInput::parseTorrentBase64($base64);
+			} elseif ($kind === 'url') {
+				$source = $input['url'] ?? null;
+				if (!is_string($source) || $source === '' || strlen($source) > 16384 || preg_match('/[\x00-\x20\x7F]/', $source)) {
+					throw new InvalidArgumentException('A valid torrent URL is required');
+				}
+				$parts = parse_url($source);
+				if (!is_array($parts) || !in_array(strtolower((string)($parts['scheme'] ?? '')), ['http', 'https', 'magnet'], true)) {
+					throw new InvalidArgumentException('qBittorrent accepts magnet or HTTP(S) torrent URLs');
+				}
+			} else {
+				throw new InvalidArgumentException('Unsupported download kind');
 			}
-			$metadata = TorrentInput::parseMagnet($source);
-		} elseif ($kind === 'torrent') {
-			$base64 = $input['torrent'] ?? null;
-			if (!is_string($base64)) {
-				throw new InvalidArgumentException('Base64 torrent data is required');
-			}
-			$metadata = TorrentInput::parseTorrentBase64($base64);
-		} elseif ($kind === 'url') {
-			$source = $input['url'] ?? null;
-			if (!is_string($source) || $source === '' || strlen($source) > 16384 || preg_match('/[\x00-\x20\x7F]/', $source)) {
-				throw new InvalidArgumentException('A valid torrent URL is required');
-			}
-			$parts = parse_url($source);
-			if (!is_array($parts) || !in_array(strtolower((string)($parts['scheme'] ?? '')), ['http', 'https', 'magnet'], true)) {
-				throw new InvalidArgumentException('qBittorrent accepts magnet or HTTP(S) torrent URLs');
-			}
-		} else {
-			throw new InvalidArgumentException('Unsupported download kind');
-		}
 
-		if ($metadata !== null) {
-			$this->assertNotDuplicate($metadata['hashes']);
+			if ($metadata !== null) {
+				$this->assertNotDuplicate($metadata['hashes']);
+			}
+		} catch (InvalidArgumentException|DuplicateDownloadException|DownloaderRejectedException $e) {
+			throw $e;
+		} catch (\Throwable $e) {
+			throw new DownloaderRejectedException('qBittorrent could not be reached; the download was not added', 0, $e);
 		}
 
 		if ($kind === 'torrent') {
@@ -105,10 +112,14 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 			]]);
 		}
 
+		// A 4xx answer (qBittorrent 5.2 uses 409 when nothing was added) means the request was refused.
+		if ($response['status'] >= 400 && $response['status'] < 500) {
+			throw new DownloaderRejectedException('qBittorrent rejected the torrent (HTTP ' . $response['status'] . ')');
+		}
 		$this->expectSuccess($response, 'qBittorrent add torrent');
 		$body = trim($response['body']);
 		if (strcasecmp($body, 'Fails.') === 0) {
-			throw new RuntimeException('qBittorrent rejected the torrent');
+			throw new DownloaderRejectedException('qBittorrent rejected the torrent');
 		}
 		if ($body === '' || strcasecmp($body, 'Ok.') === 0) {
 			return ['backendId' => null, 'reference' => $reference];
@@ -123,7 +134,7 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 			throw new RuntimeException('qBittorrent returned an unrecognized add response');
 		}
 		if (isset($result['success']) && $result['success'] === false) {
-			throw new RuntimeException('qBittorrent rejected the torrent');
+			throw new DownloaderRejectedException('qBittorrent rejected the torrent');
 		}
 
 		$addedIds = $result['added_torrent_ids'] ?? [];
@@ -429,13 +440,16 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 			'form_params' => ['username' => $username, 'password' => $password],
 			'headers' => array_replace(['Accept' => 'text/plain'], $this->sameOriginHeaders()),
 		]);
-		$this->expectSuccess($response, 'qBittorrent login');
+		// A refused login means no further request was sent, so it is a definite rejection.
+		if ($response['status'] < 200 || $response['status'] >= 300) {
+			throw new DownloaderRejectedException('qBittorrent login failed with HTTP status ' . $response['status']);
+		}
 		$cookieHeaders = $response['headers']['set-cookie'] ?? '';
 		if (is_array($cookieHeaders)) {
 			$cookieHeaders = implode("\n", array_map('strval', $cookieHeaders));
 		}
 		if (!is_string($cookieHeaders) || !preg_match('/(?:^|[\r\n,]\s*)((?:SID|QBT_SID_[0-9]+)=[^;\s,\x00-\x1F\x7F]+)(?=;|,|\r|\n|$)/', $cookieHeaders, $match)) {
-			throw new RuntimeException('qBittorrent login did not return a valid SID cookie');
+			throw new DownloaderRejectedException('qBittorrent login was rejected; check the username and password');
 		}
 		$this->sessionCookie = $match[1];
 		$this->sessionEndpoint = $sessionEndpoint;

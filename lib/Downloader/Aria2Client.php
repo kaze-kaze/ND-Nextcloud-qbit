@@ -29,39 +29,49 @@ final class Aria2Client extends AbstractDownloaderClient {
 			$options['out'] = (string)$input['filename'];
 		}
 
-		if ($kind === 'url') {
-			// aria2 has no option to stop HTTP redirects; egress filtering on the aria2 host is
-			// the only reliable boundary. Metalink documents would start further downloads of
-			// URLs that were never validated, so they are not followed.
-			$options['follow-metalink'] = 'false';
-			$url = $input['url'] ?? null;
-			if (!is_string($url) || $url === '') {
-				throw new InvalidArgumentException('A URL is required');
+		// Nothing has been submitted until the add call below, so every failure here is definite.
+		try {
+			if ($kind === 'url') {
+				// aria2 has no option to stop HTTP redirects; egress filtering on the aria2 host is
+				// the only reliable boundary. Metalink documents would start further downloads of
+				// URLs that were never validated, so they are not followed.
+				$options['follow-metalink'] = 'false';
+				$url = $input['url'] ?? null;
+				if (!is_string($url) || $url === '') {
+					throw new InvalidArgumentException('A URL is required');
+				}
+				$method = 'aria2.addUri';
+				$params = [[$url], $options];
+			} elseif ($kind === 'magnet') {
+				$magnet = $input['magnet'] ?? null;
+				if (!is_string($magnet)) {
+					throw new InvalidArgumentException('A magnet URI is required');
+				}
+				$metadata = TorrentInput::parseMagnet($magnet);
+				TorrentInput::assertAria2Supported($metadata);
+				$this->assertNotDuplicate((string)$metadata['v1Hash']);
+				$method = 'aria2.addUri';
+				$params = [[$magnet], $options];
+			} elseif ($kind === 'torrent') {
+				$base64 = $input['torrent'] ?? null;
+				if (!is_string($base64)) {
+					throw new InvalidArgumentException('Base64 torrent data is required');
+				}
+				$metadata = TorrentInput::parseTorrentBase64($base64);
+				TorrentInput::assertAria2Supported($metadata);
+				$this->assertNotDuplicate((string)$metadata['v1Hash']);
+				$method = 'aria2.addTorrent';
+				$params = [$base64, [], $options];
+			} else {
+				throw new InvalidArgumentException('Unsupported download kind');
 			}
-			$uris = [$url];
-			$result = $this->rpc('aria2.addUri', [$uris, $options]);
-		} elseif ($kind === 'magnet') {
-			$magnet = $input['magnet'] ?? null;
-			if (!is_string($magnet)) {
-				throw new InvalidArgumentException('A magnet URI is required');
-			}
-			$metadata = TorrentInput::parseMagnet($magnet);
-			TorrentInput::assertAria2Supported($metadata);
-			$this->assertNotDuplicate((string)$metadata['v1Hash']);
-			$result = $this->rpc('aria2.addUri', [[$magnet], $options]);
-		} elseif ($kind === 'torrent') {
-			$base64 = $input['torrent'] ?? null;
-			if (!is_string($base64)) {
-				throw new InvalidArgumentException('Base64 torrent data is required');
-			}
-			$metadata = TorrentInput::parseTorrentBase64($base64);
-			TorrentInput::assertAria2Supported($metadata);
-			$this->assertNotDuplicate((string)$metadata['v1Hash']);
-			$result = $this->rpc('aria2.addTorrent', [$base64, [], $options]);
-		} else {
-			throw new InvalidArgumentException('Unsupported download kind');
+		} catch (InvalidArgumentException|DuplicateDownloadException|DownloaderRejectedException $e) {
+			throw $e;
+		} catch (\Throwable $e) {
+			throw new DownloaderRejectedException('aria2 could not be reached; the download was not added', 0, $e);
 		}
 
+		$result = $this->rpc($method, $params);
 		if (!is_string($result) || strtolower($result) !== $gid) {
 			throw new RuntimeException('aria2 did not accept the requested task GID');
 		}
@@ -244,15 +254,16 @@ final class Aria2Client extends AbstractDownloaderClient {
 			throw new RuntimeException('aria2 JSON-RPC response returned an unexpected value');
 		}
 		if (isset($data['error']) && is_array($data['error'])) {
+			// aria2 answered and refused the call, so no download was created by it.
 			$code = (int)($data['error']['code'] ?? -1);
 			$message = (string)($data['error']['message'] ?? 'Unknown aria2 JSON-RPC error');
 			if (in_array($code, [1, 2], true) && preg_match('/secret|unauthorized|authentication/i', $message)) {
-				throw new RuntimeException('aria2 authentication failed', 0);
+				throw new DownloaderRejectedException('aria2 authentication failed', 0);
 			}
 			if ($code === 1) {
 				throw new Aria2RpcException($code, $message);
 			}
-			throw new RuntimeException('aria2 JSON-RPC error [' . $code . ']: ' . $message, $code);
+			throw new DownloaderRejectedException('aria2 JSON-RPC error [' . $code . ']: ' . $message, $code);
 		}
 		if ($response['status'] < 200 || $response['status'] >= 300) {
 			throw new RuntimeException('aria2 JSON-RPC request failed with HTTP status ' . $response['status']);
@@ -360,7 +371,7 @@ final class Aria2Client extends AbstractDownloaderClient {
 	}
 }
 
-final class Aria2RpcException extends RuntimeException {
+final class Aria2RpcException extends DownloaderRejectedException {
 	public function __construct(private int $rpcCode, string $message) {
 		parent::__construct($message, $rpcCode);
 	}

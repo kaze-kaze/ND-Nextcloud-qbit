@@ -6,6 +6,7 @@ namespace OCA\NdDownloaderQbit\Tests\Unit;
 
 use InvalidArgumentException;
 use OCA\NdDownloaderQbit\Downloader\Aria2Client;
+use OCA\NdDownloaderQbit\Downloader\DownloaderRejectedException;
 use OCA\NdDownloaderQbit\Downloader\DuplicateDownloadException;
 use OCA\NdDownloaderQbit\Downloader\QbittorrentClient;
 use OCA\NdDownloaderQbit\Downloader\TorrentInput;
@@ -462,6 +463,57 @@ class DownloaderClientTest {
 			throw new \Exception('Expected missing file details to be rejected');
 		} catch (RuntimeException $e) {
 			assert(str_contains($e->getMessage(), 'did not include requested torrent file details'));
+		}
+	}
+
+	public function testQbittorrentDefiniteRejectionsAreDistinguishedFromAmbiguousFailures(): void {
+		$magnet = 'magnet:?xt=urn:btih:' . str_repeat('8', 40);
+		foreach ([
+			['status' => 409, 'body' => '', 'rejected' => true],
+			['status' => 200, 'body' => 'Fails.', 'rejected' => true],
+			['status' => 503, 'body' => '', 'rejected' => false],
+		] as $case) {
+			$client = new DownloaderClientTestHttpClient([
+				['status' => 200, 'body' => '[]', 'headers' => []],
+				['status' => $case['status'], 'body' => $case['body'], 'headers' => []],
+			]);
+			try {
+				$this->qbittorrent($client, ['secret' => 'api-key'])->submit(['kind' => 'magnet', 'magnet' => $magnet], '/downloads/user-task', str_repeat('9', 32));
+				throw new \Exception('Expected the add request to fail');
+			} catch (RuntimeException $e) {
+				assert(($e instanceof DownloaderRejectedException) === $case['rejected'], 'HTTP ' . $case['status']);
+			}
+		}
+
+		// Failing before torrents/add is sent can never create a task.
+		$unreachable = new DownloaderClientTestHttpClient([]);
+		try {
+			$this->qbittorrent($unreachable, ['secret' => 'api-key'])->submit(['kind' => 'magnet', 'magnet' => $magnet], '/downloads/user-task', str_repeat('9', 32));
+			throw new \Exception('Expected the duplicate check to fail');
+		} catch (DownloaderRejectedException $e) {
+			assert(str_contains($e->getMessage(), 'could not be reached'));
+		}
+		assert(count($unreachable->requests) === 1);
+	}
+
+	public function testAria2SubmissionFailuresAreClassifiedByWhetherAnythingWasSent(): void {
+		$authFailure = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => json_encode(['error' => ['code' => 1, 'message' => 'Unauthorized']], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		try {
+			$this->aria2($authFailure)->submit(['kind' => 'url', 'url' => 'https://downloads.test/file.bin'], '/downloads/user-task', str_repeat('a', 32));
+			throw new \Exception('Expected aria2 authentication failure');
+		} catch (DownloaderRejectedException $e) {
+			assert(str_contains($e->getMessage(), 'authentication failed'));
+		}
+
+		// No answer to the add call itself: aria2 may have created the task, so it stays ambiguous.
+		$noAnswer = new DownloaderClientTestHttpClient([]);
+		try {
+			$this->aria2($noAnswer)->submit(['kind' => 'url', 'url' => 'https://downloads.test/file.bin'], '/downloads/user-task', str_repeat('a', 32));
+			throw new \Exception('Expected aria2 transport failure');
+		} catch (RuntimeException $e) {
+			assert(!$e instanceof DownloaderRejectedException);
 		}
 	}
 
