@@ -5,9 +5,16 @@ declare(strict_types=1);
 namespace OCA\NdDownloaderQbit\Downloader;
 
 use InvalidArgumentException;
+use OCP\Http\Client\IClientService;
+use OCP\ITempManager;
+use OCA\NdDownloaderQbit\Service\DownloaderConfig;
 use RuntimeException;
 
 final class Aria2Client extends AbstractDownloaderClient {
+	public function __construct(IClientService $clientService, DownloaderConfig $config, ITempManager $tempManager) {
+		parent::__construct($clientService, $config, $tempManager);
+	}
+
 	public function getId(): string {
 		return 'aria2';
 	}

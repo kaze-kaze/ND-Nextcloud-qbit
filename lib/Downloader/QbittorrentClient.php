@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace OCA\NdDownloaderQbit\Downloader;
 
 use InvalidArgumentException;
+use OCA\NdDownloaderQbit\Service\DownloaderConfig;
+use OCP\Http\Client\IClientService;
+use OCP\ITempManager;
 use RuntimeException;
 
 final class QbittorrentClient extends AbstractDownloaderClient {
@@ -15,6 +18,10 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 
 	private ?string $sessionCookie = null;
 	private ?string $sessionEndpoint = null;
+
+	public function __construct(IClientService $clientService, DownloaderConfig $config, ITempManager $tempManager) {
+		parent::__construct($clientService, $config, $tempManager);
+	}
 
 	public function getId(): string {
 		return 'qbittorrent';
@@ -91,16 +98,35 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 			if ($filename === '' || $filename === '.' || $filename === '..' || preg_match('/[\x00-\x1F\x7F]/', $filename)) {
 				$filename = 'download.torrent';
 			}
-			$options = [
-				['name' => 'torrents', 'contents' => $metadata['raw'], 'filename' => $filename,
-					'headers' => ['Content-Type' => 'application/x-bittorrent']],
-				['name' => 'savepath', 'contents' => $saveDir],
-				['name' => 'tags', 'contents' => $tag],
-				['name' => 'stopped', 'contents' => 'false'],
-				['name' => 'autoTMM', 'contents' => 'false'],
-				['name' => 'useDownloadPath', 'contents' => 'false'],
-			];
-			$response = $this->apiRequest('POST', 'torrents/add', ['multipart' => $options]);
+			$tempPath = $this->tempManager->getTemporaryFile('.torrent');
+			if ($tempPath === false) {
+				throw new DownloaderRejectedException('Unable to prepare the torrent upload');
+			}
+			$stream = @fopen($tempPath, 'w+b');
+			if ($stream === false) {
+				@unlink($tempPath);
+				throw new DownloaderRejectedException('Unable to prepare the torrent upload');
+			}
+			try {
+				if (fwrite($stream, $metadata['raw']) !== strlen($metadata['raw']) || !rewind($stream)) {
+					throw new DownloaderRejectedException('Unable to prepare the torrent upload');
+				}
+				$options = [
+					['name' => 'torrents', 'contents' => $stream, 'filename' => $filename,
+						'headers' => ['Content-Type' => 'application/x-bittorrent']],
+					['name' => 'savepath', 'contents' => $saveDir],
+					['name' => 'tags', 'contents' => $tag],
+					['name' => 'stopped', 'contents' => 'false'],
+					['name' => 'autoTMM', 'contents' => 'false'],
+					['name' => 'useDownloadPath', 'contents' => 'false'],
+				];
+				$response = $this->apiRequest('POST', 'torrents/add', ['multipart' => $options]);
+			} finally {
+				if (is_resource($stream)) {
+					fclose($stream);
+				}
+				@unlink($tempPath);
+			}
 		} else {
 			$response = $this->apiRequest('POST', 'torrents/add', ['form_params' => [
 				'urls' => $source,
@@ -416,6 +442,11 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 		}
 		$headers['Accept'] = $headers['Accept'] ?? 'application/json, text/plain';
 		$options['headers'] = $headers;
+		foreach ($options['multipart'] ?? [] as $part) {
+			if (is_resource($part['contents'] ?? null) && !rewind($part['contents'])) {
+				throw new RuntimeException('Unable to rewind temporary torrent data');
+			}
+		}
 		$response = $this->http($method, $this->apiUrl($path), $options);
 		if ($response['status'] === 403 && $secret === '' && $retrySid) {
 			$this->sessionCookie = null;

@@ -7,16 +7,19 @@ namespace OCA\NdDownloaderQbit\Downloader;
 use InvalidArgumentException;
 use OCA\NdDownloaderQbit\Service\DownloaderConfig;
 use OCP\Http\Client\IClientService;
+use OCP\ITempManager;
 use RuntimeException;
 use Throwable;
 
 abstract class AbstractDownloaderClient implements DownloaderInterface {
 	protected IClientService $clientService;
 	protected DownloaderConfig $config;
+	protected ITempManager $tempManager;
 
-	public function __construct(IClientService $clientService, DownloaderConfig $config) {
+	public function __construct(IClientService $clientService, DownloaderConfig $config, ITempManager $tempManager) {
 		$this->clientService = $clientService;
 		$this->config = $config;
+		$this->tempManager = $tempManager;
 	}
 
 	protected function endpoint(): string {
@@ -74,28 +77,55 @@ abstract class AbstractDownloaderClient implements DownloaderInterface {
 		if (!method_exists($client, $verb)) {
 			throw new RuntimeException('Nextcloud HTTP client does not support ' . strtoupper($verb));
 		}
+		$tempPath = $this->tempManager->getTemporaryFile('.http-response');
+		if ($tempPath === false) {
+			throw new RuntimeException('Unable to allocate temporary downloader response storage');
+		}
+		$bodyStream = @fopen($tempPath, 'w+b');
+		if ($bodyStream === false) {
+			@unlink($tempPath);
+			throw new RuntimeException('Unable to open temporary downloader response storage');
+		}
 		try {
-			$response = $client->{$verb}($url, $options);
-			$status = (int)$response->getStatusCode();
-			$bodyValue = $response->getBody();
-			$body = is_resource($bodyValue) ? (string)stream_get_contents($bodyValue) : (string)$bodyValue;
-			$headers = [];
-			foreach (['Set-Cookie', 'Content-Type'] as $header) {
-				if (method_exists($response, 'getHeader')) {
-					$headers[strtolower($header)] = $response->getHeader($header);
+			$options['sink'] = $bodyStream;
+			$responseTooLarge = false;
+			$options['progress'] = static function ($downloadTotal, $downloaded) use (&$responseTooLarge): void {
+				if ($downloaded > 5242880 || $downloadTotal > 5242880) {
+					$responseTooLarge = true;
+					throw new RuntimeException('Downloader response exceeded the 5 MiB limit');
 				}
+			};
+			try {
+				$response = $client->{$verb}($url, $options);
+				$status = (int)$response->getStatusCode();
+				$headers = [];
+				foreach (['Set-Cookie', 'Content-Type'] as $header) {
+					if (method_exists($response, 'getHeader')) {
+						$headers[strtolower($header)] = $response->getHeader($header);
+					}
+				}
+			} catch (Throwable $e) {
+				if ($responseTooLarge) {
+					throw new RuntimeException('Downloader response exceeded the 5 MiB limit', 0, $e);
+				}
+				// The transport message names the internal endpoint; it stays on the previous exception only.
+				throw new RuntimeException('Unable to communicate with the configured downloader', 0, $e);
 			}
-		} catch (Throwable $e) {
-			// The transport message names the internal endpoint; it stays on the previous exception only.
-			throw new RuntimeException('Unable to communicate with the configured downloader', 0, $e);
+			rewind($bodyStream);
+			$body = stream_get_contents($bodyStream, 5242881);
+			if ($body === false || strlen($body) > 5242880) {
+				throw new RuntimeException('Downloader response exceeded the 5 MiB limit');
+			}
+			if ($status >= 300 && $status < 400) {
+				throw new RuntimeException('Downloader returned an HTTP redirect; redirects are disabled');
+			}
+			return ['status' => $status, 'body' => $body, 'headers' => $headers];
+		} finally {
+			if (is_resource($bodyStream)) {
+				fclose($bodyStream);
+			}
+			@unlink($tempPath);
 		}
-		if (strlen($body) > 5242880) {
-			throw new RuntimeException('Downloader response exceeded the 5 MiB limit');
-		}
-		if ($status >= 300 && $status < 400) {
-			throw new RuntimeException('Downloader returned an HTTP redirect; redirects are disabled');
-		}
-		return ['status' => $status, 'body' => $body, 'headers' => $headers];
 	}
 
 	protected function expectSuccess(array $response, string $operation): void {

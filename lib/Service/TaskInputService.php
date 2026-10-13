@@ -6,12 +6,17 @@ namespace OCA\NdDownloaderQbit\Service;
 
 use InvalidArgumentException;
 use OCP\Http\Client\IClientService;
+use OCP\ITempManager;
 use RuntimeException;
 
 class TaskInputService {
     public const MAX_TORRENT_BYTES = 5242880;
 
-    public function __construct(private UrlValidator $validator, private IClientService $clients) {
+    public function __construct(
+        private UrlValidator $validator,
+        private IClientService $clients,
+        private ITempManager $tempManager
+    ) {
     }
 
     public function prepare(array $input, string $downloader): array {
@@ -60,9 +65,14 @@ class TaskInputService {
         if (!in_array(strtolower((string)parse_url($url, PHP_URL_SCHEME)), ['http', 'https'], true)) {
             throw new InvalidArgumentException('qBittorrent URL downloads require an HTTP(S) torrent file');
         }
-        $stream = tmpfile();
-        if ($stream === false) {
+        $path = $this->tempManager->getTemporaryFile('.torrent');
+        if ($path === false) {
             throw new RuntimeException('Unable to allocate temporary torrent storage');
+        }
+        $stream = @fopen($path, 'w+b');
+        if ($stream === false) {
+            @unlink($path);
+            throw new RuntimeException('Unable to open temporary torrent storage');
         }
         try {
             // This client never receives downloader credentials. Redirects are deliberately rejected.
@@ -90,7 +100,10 @@ class TaskInputService {
         } catch (\Throwable $e) {
             throw new InvalidArgumentException('Unable to retrieve torrent metadata; upload the .torrent file instead', 0, $e);
         } finally {
-            fclose($stream);
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+            @unlink($path);
         }
     }
 }

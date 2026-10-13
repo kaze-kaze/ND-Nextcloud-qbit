@@ -18,6 +18,7 @@ use OCA\NdDownloaderQbit\Service\UrlValidator;
 use OCP\BackgroundJob\IJobList;
 use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
+use OCA\NdDownloaderQbit\Tests\Support\TestTempManager;
 use OCP\Http\Client\IClientService;
 use OCP\IConfig;
 use OCP\Lock\ILockingProvider;
@@ -66,7 +67,7 @@ class TaskServiceTest {
                 throw new RuntimeException('Unexpected HTTP client use in a Magnet test');
             }
         };
-        $inputs = new TaskInputService(new UrlValidator($store), $httpClients);
+        $inputs = new TaskInputService(new UrlValidator($store), $httpClients, new TestTempManager());
         $logger = new TaskServiceTestLogger();
         $service = new TaskService($registry, $config, $repository, $storage, $inputs, $rootFolder, $locks, $jobs, $logger);
 

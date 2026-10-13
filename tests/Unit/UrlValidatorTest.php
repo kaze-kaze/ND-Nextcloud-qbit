@@ -7,6 +7,7 @@ namespace OCA\NdDownloaderQbit\Tests\Unit;
 use InvalidArgumentException;
 use OCA\NdDownloaderQbit\Service\TaskInputService;
 use OCA\NdDownloaderQbit\Service\UrlValidator;
+use OCA\NdDownloaderQbit\Tests\Support\TestTempManager;
 use OCP\Http\Client\IClientService;
 use OCP\IConfig;
 
@@ -242,7 +243,7 @@ class UrlValidatorTest {
                 throw new \LogicException('No HTTP request is permitted in this test');
             }
         };
-        $inputs = new TaskInputService(new UrlValidator($this->createConfig()), $clients);
+        $inputs = new TaskInputService(new UrlValidator($this->createConfig()), $clients, new TestTempManager());
         foreach (['aria2', 'qbittorrent'] as $backend) {
             foreach (['0:0:0:0:0:ffff:7f00:1', '0:0:0:0:0:ffff:a9fe:a9fe', '100.64.0.1'] as $ip) {
                 try {

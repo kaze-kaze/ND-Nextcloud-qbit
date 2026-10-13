@@ -32,6 +32,14 @@ namespace OCP {
     }
 }
 
+namespace OCP {
+    if (!interface_exists(ITempManager::class)) {
+        interface ITempManager {
+            public function getTemporaryFile(string $postFix = ''): string|false;
+        }
+    }
+}
+
 namespace OCP\DB\QueryBuilder {
     if (!interface_exists(IQueryBuilder::class)) {
         interface IQueryBuilder {
@@ -148,6 +156,7 @@ namespace OCP\Files {
                 throw new \RuntimeException("Node not found by id: {$id}");
             }
 
+            /** Nextcloud 29+ API used by the app in production. */
             public function getFirstNodeById(int $id): ?Node {
                 try {
                     return $this->getById($id);
@@ -323,6 +332,7 @@ namespace Psr\Log {
 namespace OCA\NdDownloaderQbit\Tests\Support {
     use OCA\NdDownloaderQbit\Service\TaskOwnershipService;
     use OCP\IConfig;
+    use OCP\ITempManager;
     use OCP\Security\ICrypto;
     use Psr\Log\LoggerInterface;
 
@@ -419,6 +429,47 @@ namespace OCA\NdDownloaderQbit\Tests\Support {
 
         private function write(string $level, mixed $message, array $context): void {
             $this->records[] = ['level' => $level, 'message' => (string)$message, 'context' => $context];
+        }
+    }
+
+    final class TestTempManager implements ITempManager {
+        public array $paths = [];
+        private string $directory;
+
+        public function __construct() {
+            $this->directory = sys_get_temp_dir() . '/nddownloader-test-' . bin2hex(random_bytes(8));
+            if (!mkdir($this->directory, 0700) && !is_dir($this->directory)) {
+                throw new \RuntimeException('Unable to create test temporary directory');
+            }
+        }
+
+        public function getTemporaryFile(string $postFix = ''): string|false {
+            $path = @tempnam($this->directory, 'nd-');
+            if ($path === false) {
+                return false;
+            }
+            if ($postFix !== '') {
+                $withPostFix = $path . $postFix;
+                if (!@rename($path, $withPostFix)) {
+                    @unlink($path);
+                    return false;
+                }
+                $path = $withPostFix;
+            }
+            $this->paths[] = $path;
+            return $path;
+        }
+
+        public function cleanup(): void {
+            foreach ($this->paths as $path) {
+                @unlink($path);
+            }
+            $this->paths = [];
+            @rmdir($this->directory);
+        }
+
+        public function __destruct() {
+            $this->cleanup();
         }
     }
 }

@@ -11,6 +11,7 @@ use OCA\NdDownloaderQbit\Downloader\DuplicateDownloadException;
 use OCA\NdDownloaderQbit\Downloader\QbittorrentClient;
 use OCA\NdDownloaderQbit\Downloader\TorrentInput;
 use OCA\NdDownloaderQbit\Service\DownloaderConfig;
+use OCA\NdDownloaderQbit\Tests\Support\TestTempManager;
 use OCP\Http\Client\IClientService;
 use OCP\IConfig;
 use OCP\Security\ICrypto;
@@ -218,6 +219,52 @@ class DownloaderClientTest {
 		assert(($form['useDownloadPath'] ?? null) === 'false');
 		assert(($form['savepath'] ?? null) === '/downloads/user-task');
 		assert(($form['tags'] ?? null) === 'nd-' . str_repeat('c', 32));
+	}
+
+	public function testQbittorrentTorrentMultipartUsesManagedFileAndRewindsOnSidRetry(): void {
+		$http = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => 'Ok.', 'headers' => ['Set-Cookie' => 'SID=FIRST; Path=/']],
+			['status' => 200, 'body' => '[]', 'headers' => []],
+			['status' => 403, 'body' => '', 'headers' => []],
+			['status' => 200, 'body' => 'Ok.', 'headers' => ['Set-Cookie' => 'SID=SECOND; Path=/']],
+			['status' => 200, 'body' => 'Ok.', 'headers' => []],
+		]);
+		$tempManager = new TestTempManager();
+		$torrent = 'd4:infod6:lengthi10e4:name4:test12:piece lengthi16384e6:pieces20:' . str_repeat("\0", 20) . 'ee';
+		$client = $this->qbittorrent($http, ['username' => 'admin', 'password' => 'test-password'], $tempManager);
+
+		$client->submit(['kind' => 'torrent', 'torrent' => base64_encode($torrent), 'filename' => 'test.torrent'],
+			'/downloads/user-task', str_repeat('c', 32));
+
+		$add = $http->requests[2];
+		$parts = $add['options']['multipart'];
+		assert(count($http->multipartObservations) === 2);
+		assert($http->multipartObservations[0]['payload'] === $torrent);
+		assert($http->multipartObservations[1]['payload'] === $torrent, 'SID retry must rewind the upload stream');
+		assert(str_starts_with($http->multipartObservations[0]['path'], realpath(sys_get_temp_dir()) . '/nddownloader-test-'));
+		assert(!file_exists($http->multipartObservations[0]['path']), 'Torrent upload temporary file must be removed after the request');
+		assert($parts[0]['filename'] === 'test.torrent');
+		$tempManager->cleanup();
+	}
+
+	public function testQbittorrentMultipartTempFileIsRemovedWhenRequestFails(): void {
+		$http = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => '[]', 'headers' => []],
+			['throw' => new RuntimeException('Simulated request failure')],
+		]);
+		$tempManager = new TestTempManager();
+		$torrent = 'd4:infod6:lengthi10e4:name4:test12:piece lengthi16384e6:pieces20:' . str_repeat("\0", 20) . 'ee';
+		try {
+			$this->qbittorrent($http, ['secret' => 'api-key'], $tempManager)->submit(
+				['kind' => 'torrent', 'torrent' => base64_encode($torrent)], '/downloads/user-task', str_repeat('d', 32)
+			);
+			throw new \Exception('Expected the torrent request to fail');
+		} catch (RuntimeException) {
+			// Expected.
+		}
+		assert(isset($http->multipartObservations[0]['path']));
+		assert(!file_exists($http->multipartObservations[0]['path']), 'Torrent upload temporary file must be removed after a failed request');
+		$tempManager->cleanup();
 	}
 
 	public function testQbittorrentDuplicateCarriesOnlyTheMatchingBackendHash(): void {
@@ -536,13 +583,13 @@ class DownloaderClientTest {
 		assert(TorrentInput::MAX_TORRENT_BYTES === 5 * 1024 * 1024);
 	}
 
-	private function qbittorrent(DownloaderClientTestHttpClient $http, array $credentials): QbittorrentClient {
+	private function qbittorrent(DownloaderClientTestHttpClient $http, array $credentials, ?TestTempManager $tempManager = null): QbittorrentClient {
 		return new QbittorrentClient($http, $this->config('qbittorrent', array_replace([
 			'enabled' => true,
 			'endpoint' => 'http://qbit.test:8080',
 			'downloadDir' => '/downloads',
 			'localDir' => '/downloads/qbittorrent',
-		], $credentials)));
+		], $credentials)), $tempManager ?? new TestTempManager());
 	}
 
 	private function aria2(DownloaderClientTestHttpClient $http): Aria2Client {
@@ -552,7 +599,7 @@ class DownloaderClientTest {
 			'secret' => 'aria-secret',
 			'downloadDir' => '/downloads',
 			'localDir' => '/downloads/aria2',
-		]));
+		]), new TestTempManager());
 	}
 
 	private function config(string $id, array $backend): DownloaderConfig {
@@ -602,6 +649,7 @@ final class DownloaderClientTestCrypto implements ICrypto {
 
 final class DownloaderClientTestHttpClient implements IClientService {
 	public array $requests = [];
+	public array $multipartObservations = [];
 	private array $responses;
 
 	public function __construct(array $responses) {
@@ -614,12 +662,33 @@ final class DownloaderClientTestHttpClient implements IClientService {
 
 	public function send(string $method, string $url, array $options): DownloaderClientTestHttpResponse {
 		$this->requests[] = ['method' => $method, 'url' => $url, 'options' => $options];
+		if (is_resource($options['body'] ?? null)) {
+			$this->bodyObservations[] = ['path' => stream_get_meta_data($options['body'])['uri'], 'payload' => stream_get_contents($options['body'])];
+		}
+		foreach ($options['multipart'] ?? [] as $part) {
+			if (!is_resource($part['contents'] ?? null)) {
+				continue;
+			}
+			$stream = $part['contents'];
+			$path = stream_get_meta_data($stream)['uri'];
+			$payload = stream_get_contents($stream);
+			$this->multipartObservations[] = ['path' => $path, 'payload' => $payload];
+		}
 		$response = array_shift($this->responses);
 		if (!is_array($response)) {
 			throw new RuntimeException('No fake HTTP response configured for ' . $method . ' ' . $url);
 		}
 		if (isset($response['throw'])) {
 			throw $response['throw'];
+		}
+		$body = (string)$response['body'];
+		if (is_resource($options['sink'] ?? null)) {
+			if (isset($options['progress'])) {
+				$options['progress'](strlen($body), strlen($body), 0, 0);
+			}
+			if (fwrite($options['sink'], $body) !== strlen($body) || !rewind($options['sink'])) {
+				throw new RuntimeException('Unable to write fake HTTP response sink');
+			}
 		}
 		return new DownloaderClientTestHttpResponse($response['status'], $response['body'], $response['headers'] ?? []);
 	}
