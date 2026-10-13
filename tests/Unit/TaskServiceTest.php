@@ -767,7 +767,32 @@ class TaskServiceTest {
         assert($fixture['repository']->getTask('bob-task')['backend_id'] === 'shared-gid');
     }
 
+    public function testDetachedDownloaderIsRecheckedHourly(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture);
+        $fixture['config']->save(['aria2' => ['enabled' => false]]);
 
+        $before = time();
+        $fixture['service']->process($record['task_id']);
+
+        $after = $fixture['repository']->getTask($record['task_id']);
+        assert($after['next_attempt'] >= $before + 3600 && $after['next_attempt'] <= time() + 3600);
+        assert($after['retry_count'] === 0);
+    }
+
+    public function testDownloaderErrorIsClearedOnceTheTaskIsReachableAgain(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, recordChanges: [
+            'import_state' => 'failed', 'retry_count' => 0,
+            'import_error' => 'Downloader task no longer uses its assigned directory',
+        ]);
+
+        $fixture['service']->process($record['task_id']);
+
+        $after = $fixture['repository']->getTask($record['task_id']);
+        assert($after['import_state'] === 'pending');
+        assert($after['import_error'] === '');
+    }
 
     public function testInvalidUtf8FileNameIsRejected(): void {
         $fixture = $this->createFixture();
@@ -780,7 +805,44 @@ class TaskServiceTest {
         assert($fixture['repository']->getUserTasks('alice') === []);
     }
 
+    public function testImportRetriesPauseAfterTheAutomaticBudgetUntilManualRetry(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: [
+            'status' => 'completed', 'downloadComplete' => true,
+            'files' => [['path' => '/downloads/example.bin', 'relativePath' => 'example.bin', 'size' => 12]],
+        ], recordChanges: ['retry_count' => TaskService::MAX_AUTOMATIC_IMPORT_ATTEMPTS - 1, 'import_state' => 'failed']);
+        $fixture['storage']->syncException = new RuntimeException('Storage is read-only');
 
+        $fixture['service']->process($record['task_id']);
+        $paused = $fixture['repository']->getTask($record['task_id']);
+        assert($paused['import_state'] === 'failed');
+        assert($paused['retry_count'] === TaskService::MAX_AUTOMATIC_IMPORT_ATTEMPTS);
+        assert($paused['next_attempt'] > time() + 365 * 86400);
+        assert(str_contains($paused['import_error'], 'Automatic retries are paused'));
+        assert(!in_array($record['task_id'], array_column($fixture['repository']->getPendingTasks(), 'task_id'), true));
+
+        $fixture['storage']->syncException = null;
+        $fixture['service']->queueImport('alice', $record['task_id']);
+        $fixture['service']->process($record['task_id']);
+        $imported = $fixture['repository']->getTask($record['task_id']);
+        assert($imported['import_state'] === 'imported');
+        assert($imported['retry_count'] === 0);
+    }
+
+    public function testUnreachableDownloaderDoesNotConsumeImportRetries(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, recordChanges: ['retry_count' => 3]);
+        $fixture['aria2']->fetchException = new RuntimeException('cURL error 7: Failed to connect to aria2 port 6800');
+
+        $before = time();
+        $fixture['service']->process($record['task_id']);
+        $after = $fixture['repository']->getTask($record['task_id']);
+        assert($after['retry_count'] === 3);
+        assert($after['import_state'] === 'pending');
+        assert($after['import_error'] === '', 'Transport details must not be shown to users');
+        assert($after['next_attempt'] >= $before + 300 && $after['next_attempt'] <= time() + 300);
+        assert($fixture['storage']->syncCalls === []);
+    }
 }
 
 class TaskServiceTestMemoryConfig implements IConfig {

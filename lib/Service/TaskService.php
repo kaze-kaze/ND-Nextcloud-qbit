@@ -16,6 +16,12 @@ use OCP\Lock\ILockingProvider;
 use Psr\Log\LoggerInterface;
 
 class TaskService {
+    /** Failed imports retry with backoff (about five hours in total), then wait for a manual retry. */
+    public const MAX_AUTOMATIC_IMPORT_ATTEMPTS = 10;
+    private const PAUSED_RETRY_DELAY = 315360000;
+    /** Delay before re-checking a downloader that could not be reached or verified. */
+    private const REFRESH_RETRY_DELAY = 300;
+
     public function __construct(
         private DownloaderRegistry $downloaders,
         private DownloaderConfig $config,
@@ -337,10 +343,27 @@ class TaskService {
                 }
                 try {
                     $data = $this->refresh($record);
-                    if (!$data || empty($data['downloadComplete'])) {
-                        $this->tasks->updateTask($id, ['next_attempt' => time() + 60]);
-                        return;
+                } catch (\Throwable $e) {
+                    // An unreachable or reconfigured downloader is not an import failure: keep checking
+                    // without consuming the automatic import retry budget or exposing transport details.
+                    // A disabled or reconfigured downloader needs no network check, so it is re-checked hourly.
+                    $fields = ['next_attempt' => time() + ($this->isDetached($record) ? 3600 : self::REFRESH_RETRY_DELAY)];
+                    if ($e instanceof TaskException) {
+                        $fields += ['import_state' => 'failed', 'import_error' => $this->safeError($e)];
                     }
+                    $this->tasks->updateTask($id, $fields);
+                    return;
+                }
+                if (!$data || empty($data['downloadComplete'])) {
+                    $fields = ['next_attempt' => time() + 60];
+                    if ($record['import_state'] === 'failed' && (int)$record['retry_count'] === 0) {
+                        // The downloader error shown earlier no longer applies (import failures set retry_count).
+                        $fields += ['import_state' => 'pending', 'import_error' => ''];
+                    }
+                    $this->tasks->updateTask($id, $fields);
+                    return;
+                }
+                try {
                     $this->tasks->updateTask($id, ['import_state' => 'importing', 'import_error' => '']);
                     $task = array_replace($data, [
                         'id' => $id, 'downloader' => $record['downloader'], 'sourceDir' => $record['source_dir'],
@@ -355,9 +378,16 @@ class TaskService {
                         'destination' => $result['destination'] ?? '', 'import_error' => '', 'retry_count' => 0, 'next_attempt' => 0]);
                 } catch (\Throwable $e) {
                     $attempts = (int)$record['retry_count'] + 1;
-                    $this->tasks->updateTask($id, ['import_state' => 'failed', 'import_error' => $this->safeError($e),
-                        'retry_count' => $attempts, 'next_attempt' => time() + min(3600, 60 * (2 ** min($attempts, 6)))]);
-                    $this->logger->warning('Download import will be retried', ['app' => 'nddownloader_qbit', 'task' => $id, 'attempt' => $attempts]);
+                    $exhausted = $attempts >= self::MAX_AUTOMATIC_IMPORT_ATTEMPTS;
+                    $message = $this->safeError($e);
+                    if ($exhausted) {
+                        $message .= ' Automatic retries are paused; use Retry import after fixing the cause.';
+                    }
+                    $this->tasks->updateTask($id, ['import_state' => 'failed', 'import_error' => $message,
+                        'retry_count' => $attempts, 'next_attempt' => $exhausted ? time() + self::PAUSED_RETRY_DELAY
+                            : time() + min(3600, 60 * (2 ** min($attempts, 6)))]);
+                    $this->logger->warning($exhausted ? 'Download import failed; automatic retries are paused' : 'Download import will be retried',
+                        ['app' => 'nddownloader_qbit', 'task' => $id, 'attempt' => $attempts]);
                 }
             });
         } catch (\OCP\Lock\LockedException $e) {
