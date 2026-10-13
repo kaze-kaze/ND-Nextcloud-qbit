@@ -170,10 +170,7 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 			if (!isset($requested[$backendId])) {
 				continue;
 			}
-			if (!isset($item['files']) || !is_array($item['files'])) {
-				throw new RuntimeException('qBittorrent did not include requested torrent file details');
-			}
-			$tasks[$backendId] = $this->normalizeTask($backendId, $item, $item['files']);
+			$tasks[$backendId] = $this->normalizeTask($backendId, $item, $this->fileRecords($item));
 		}
 		return $tasks;
 	}
@@ -230,10 +227,22 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 		if ($info === null) {
 			return null;
 		}
-		if (!isset($info['files']) || !is_array($info['files'])) {
-			throw new RuntimeException('qBittorrent did not include requested torrent file details');
+		return $this->normalizeTask($backendId, $info, $this->fileRecords($info));
+	}
+
+	/**
+	 * qBittorrent includes the file list only after torrent metadata is known; a magnet
+	 * that is still fetching (or was stopped before) metadata legitimately has no files yet.
+	 */
+	private function fileRecords(array $info): array {
+		if (isset($info['files']) && is_array($info['files'])) {
+			return $info['files'];
 		}
-		return $this->normalizeTask($backendId, $info, $info['files']);
+		$state = (string)($info['state'] ?? '');
+		if (($info['has_metadata'] ?? null) === false || in_array($state, ['metaDL', 'forcedMetaDL'], true)) {
+			return [];
+		}
+		throw new RuntimeException('qBittorrent did not include requested torrent file details');
 	}
 
 	private function normalizeTask(string $backendId, array $info, array $fileRecords): array {

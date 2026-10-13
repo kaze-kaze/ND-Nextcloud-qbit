@@ -425,6 +425,46 @@ class DownloaderClientTest {
 		}
 	}
 
+	public function testQbittorrentMagnetWithoutMetadataIsReportedInsteadOfFailing(): void {
+		$fetching = str_repeat('5', 40);
+		$stopped = str_repeat('6', 40);
+		$items = [
+			['hash' => $fetching, 'name' => $fetching, 'save_path' => '/downloads/task-source', 'state' => 'metaDL',
+				'has_metadata' => false, 'eta' => '8640000'],
+			['hash' => $stopped, 'name' => $stopped, 'save_path' => '/downloads/task-source', 'state' => 'stoppedDL',
+				'has_metadata' => false, 'eta' => '8640000'],
+		];
+		$client = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => json_encode($items, JSON_THROW_ON_ERROR), 'headers' => []],
+			['status' => 200, 'body' => json_encode([$items[0]], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		$downloader = $this->qbittorrent($client, ['secret' => 'api-key']);
+
+		$tasks = $downloader->fetchTasks([$fetching, $stopped]);
+		assert($tasks[$fetching]['status'] === 'metadata');
+		assert($tasks[$fetching]['files'] === [] && $tasks[$fetching]['downloadComplete'] === false);
+		assert($tasks[$stopped]['status'] === 'paused' && $tasks[$stopped]['downloadComplete'] === false);
+		$single = $downloader->fetchTask($fetching);
+		assert($single !== null && $single['status'] === 'metadata');
+	}
+
+	public function testQbittorrentTorrentWithMetadataStillRequiresFileDetails(): void {
+		$hash = str_repeat('7', 40);
+		$client = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => json_encode([[
+				'hash' => $hash, 'name' => 'Complete torrent', 'save_path' => '/downloads/task-source',
+				'state' => 'uploading', 'has_metadata' => true,
+			]], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+
+		try {
+			$this->qbittorrent($client, ['secret' => 'api-key'])->fetchTask($hash);
+			throw new \Exception('Expected missing file details to be rejected');
+		} catch (RuntimeException $e) {
+			assert(str_contains($e->getMessage(), 'did not include requested torrent file details'));
+		}
+	}
+
 	public function testTorrentInputRejectsControlCharactersAndEscapingPaths(): void {
 		try {
 			TorrentInput::parseMagnet("magnet:?xt=urn:btih:" . str_repeat('a', 40) . "\0");

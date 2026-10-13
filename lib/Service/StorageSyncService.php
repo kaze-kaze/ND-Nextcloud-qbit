@@ -315,6 +315,12 @@ class StorageSyncService {
             if (!is_array($file)) {
                 throw new RuntimeException('Task file manifest is invalid');
             }
+            // Padding files (BEP 47 ".pad/<size>", older BitComet "_____padding_file_…") only align
+            // pieces. aria2 lists them as ordinary, possibly identically named files; never import them.
+            if (is_string($file['relativePath'] ?? null)
+                && preg_match('~(?:^|/)(?:\.pad/[0-9]+|_____padding_file_[^/]*)$~D', $file['relativePath'])) {
+                continue;
+            }
             $isSelected = $this->isTruthyFlag($file['selected'] ?? null);
             if (!$isSelected) {
                 continue;

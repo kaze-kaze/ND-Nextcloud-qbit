@@ -104,8 +104,8 @@ final class TorrentInput {
 			throw new InvalidArgumentException('Torrent info must be a dictionary');
 		}
 
-		$name = self::requiredString($infoNode, 'name', 'Torrent name is missing');
-		self::validatePathSegment($name);
+		// Older clients store a legacy-encoded (for example GBK) name and add a name.utf-8 copy.
+		$name = self::preferredString($infoNode, 'name', 'Torrent name is missing');
 		$pieceLength = self::requiredInteger($infoNode, 'piece length', 'Torrent piece length is missing');
 		if ($pieceLength <= 0) {
 			throw new InvalidArgumentException('Torrent piece length must be positive');
@@ -146,6 +146,7 @@ final class TorrentInput {
 		$files = $v1Files ?? $v2Files;
 		self::assertNoPathCollisions($files);
 		$hashes = array_values(array_unique(array_filter([$v1Hash, $v2Hash])));
+		$infoBytes = substr($raw, $infoNode->start, $infoNode->end - $infoNode->start);
 
 		return [
 			'v1Hash' => $v1Hash,
@@ -155,6 +156,9 @@ final class TorrentInput {
 			'files' => $files,
 			'raw' => $raw,
 			'format' => $v1Hash !== null && $v2Hash !== null ? 'hybrid' : ($v1Hash !== null ? 'v1' : 'v2'),
+			// aria2 re-encodes the info dictionary with sorted keys, so its info hash differs from the
+			// hash of a non-canonical original; qBittorrent hashes the original bytes.
+			'canonical' => self::encodeCanonical($infoNode) === $infoBytes,
 		];
 	}
 
@@ -162,6 +166,28 @@ final class TorrentInput {
 		if (!is_string($metadata['v1Hash'] ?? null) || !preg_match('/^[a-f0-9]{40}$/D', $metadata['v1Hash'])) {
 			throw new InvalidArgumentException('aria2 supports only torrents with a BitTorrent v1 info hash');
 		}
+		if (($metadata['canonical'] ?? true) !== true) {
+			throw new InvalidArgumentException('aria2 cannot use this torrent because its info dictionary is not canonically encoded; use qBittorrent');
+		}
+	}
+
+	private static function encodeCanonical(TorrentBencodeNode $node): string {
+		if ($node->type === 'integer') {
+			return 'i' . $node->value . 'e';
+		}
+		if ($node->type === 'string') {
+			return strlen($node->value) . ':' . $node->value;
+		}
+		if ($node->type === 'list') {
+			return 'l' . implode('', array_map(self::encodeCanonical(...), $node->value)) . 'e';
+		}
+		$keys = array_map('strval', array_keys($node->value));
+		sort($keys, SORT_STRING);
+		$encoded = '';
+		foreach ($keys as $key) {
+			$encoded .= strlen($key) . ':' . $key . self::encodeCanonical($node->value[$key]);
+		}
+		return 'd' . $encoded . 'e';
 	}
 
 	/**
@@ -195,12 +221,14 @@ final class TorrentInput {
 		}
 
 		$files = [];
+		$totalLength = 0;
 		if ($hasLength) {
 			$length = self::requiredInteger($info, 'length', 'Torrent file length is missing');
 			if ($length < 0) {
 				throw new InvalidArgumentException('Torrent file length cannot be negative');
 			}
 			$files[] = ['path' => $name, 'size' => $length];
+			$totalLength = $length;
 		} else {
 			$list = $info->value['files'];
 			if (!$list instanceof TorrentBencodeNode || $list->type !== 'list' || count($list->value) === 0) {
@@ -215,8 +243,8 @@ final class TorrentInput {
 					throw new InvalidArgumentException('Torrent file length cannot be negative');
 				}
 				self::assertNotSymlink($fileNode);
-				$pathKey = isset($fileNode->value['path.utf-8']) ? 'path.utf-8' : 'path';
-				$pathNode = self::requiredNode($fileNode, $pathKey, 'Torrent file entry has no path');
+				$hasUtf8Path = isset($fileNode->value['path.utf-8']);
+				$pathNode = self::requiredNode($fileNode, $hasUtf8Path ? 'path.utf-8' : 'path', 'Torrent file entry has no path');
 				if ($pathNode->type !== 'list' || count($pathNode->value) === 0) {
 					throw new InvalidArgumentException('Torrent file path must contain at least one segment');
 				}
@@ -225,14 +253,21 @@ final class TorrentInput {
 					if ($segmentNode->type !== 'string') {
 						throw new InvalidArgumentException('Torrent path segment must be a byte string');
 					}
-					self::validatePathSegment($segmentNode->value);
+					self::validatePathSegment($segmentNode->value, $hasUtf8Path);
 					$segments[] = $segmentNode->value;
 				}
-				$files[] = ['path' => implode('/', $segments), 'size' => $length];
+				// Padding files (BEP 47) align pieces: they count towards the piece total but are
+				// never written as content, are absent from v2 file trees and may share names.
+				$totalLength += $length;
+				if (!self::isPaddingFile($fileNode)) {
+					$files[] = ['path' => implode('/', $segments), 'size' => $length];
+				}
+			}
+			if ($files === []) {
+				throw new InvalidArgumentException('Torrent contains only padding files');
 			}
 		}
 
-		$totalLength = array_sum(array_column($files, 'size'));
 		$expectedPieceCount = $totalLength === 0 ? 0 : (int)ceil($totalLength / $pieceLength);
 		if (strlen($pieces) !== $expectedPieceCount * 20) {
 			throw new InvalidArgumentException('Torrent piece hash count does not match its file sizes');
@@ -282,7 +317,9 @@ final class TorrentInput {
 			throw new InvalidArgumentException('Torrent v2 file tree contains an empty branch');
 		}
 		foreach ($tree->value as $segment => $child) {
-			if (!is_string($segment) || $segment === '') {
+			// PHP turns numeric dictionary keys such as "2024" into integers.
+			$segment = (string)$segment;
+			if ($segment === '') {
 				throw new InvalidArgumentException('Torrent v2 directory entry has an invalid path segment');
 			}
 			self::validatePathSegment($segment);
@@ -295,7 +332,8 @@ final class TorrentInput {
 	private static function assertNoPathCollisions(array $files): void {
 		$paths = [];
 		foreach ($files as $file) {
-			$path = self::validateRelativePath((string)$file['path']);
+			// Every segment was validated while parsing, including legacy-encoded v1 names.
+			$path = (string)$file['path'];
 			if (isset($paths[$path])) {
 				throw new InvalidArgumentException('Torrent contains duplicate file paths');
 			}
@@ -326,6 +364,26 @@ final class TorrentInput {
 		}
 	}
 
+	private static function isPaddingFile(TorrentBencodeNode $node): bool {
+		$attr = $node->value['attr'] ?? null;
+		return $attr instanceof TorrentBencodeNode && $attr->type === 'string' && str_contains($attr->value, 'p');
+	}
+
+	/**
+	 * Returns "<key>.utf-8" when present, otherwise "<key>". A legacy-encoded value is
+	 * accepted without UTF-8 validation because the downloader converts names it writes.
+	 */
+	private static function preferredString(TorrentBencodeNode $node, string $key, string $message): string {
+		if (isset($node->value[$key . '.utf-8'])) {
+			$value = self::requiredString($node, $key . '.utf-8', $message);
+			self::validatePathSegment($value);
+			return $value;
+		}
+		$value = self::requiredString($node, $key, $message);
+		self::validatePathSegment($value, false);
+		return $value;
+	}
+
 	private static function requiredNode(TorrentBencodeNode $node, string $key, string $message): TorrentBencodeNode {
 		$value = $node->value[$key] ?? null;
 		if (!$value instanceof TorrentBencodeNode) {
@@ -350,8 +408,8 @@ final class TorrentInput {
 		return $value->value;
 	}
 
-	private static function validatePathSegment(string $segment): void {
-		if ($segment === '' || $segment === '.' || $segment === '..' || strlen($segment) > 255 || str_contains($segment, '/') || str_contains($segment, chr(92)) || preg_match('/[\x00-\x1F\x7F]/', $segment) || preg_match('//u', $segment) !== 1) {
+	private static function validatePathSegment(string $segment, bool $requireUtf8 = true): void {
+		if ($segment === '' || $segment === '.' || $segment === '..' || strlen($segment) > 255 || str_contains($segment, '/') || str_contains($segment, chr(92)) || preg_match('/[\x00-\x1F\x7F]/', $segment) || ($requireUtf8 && preg_match('//u', $segment) !== 1)) {
 			throw new InvalidArgumentException('Torrent contains an invalid file path segment');
 		}
 	}
@@ -431,7 +489,6 @@ final class TorrentBencodeDecoder {
 			$this->offset++;
 			$kind = $current === 'l' ? 'list' : 'dictionary';
 			$values = [];
-			$lastKey = null;
 			while ($this->offset < $this->length && $this->data[$this->offset] !== 'e') {
 				if ($kind === 'list') {
 					$values[] = $this->decodeValue($depth + 1);
@@ -442,10 +499,11 @@ final class TorrentBencodeDecoder {
 					throw new InvalidArgumentException('Torrent dictionary keys must be byte strings');
 				}
 				$key = $keyNode->value;
-				if (array_key_exists($key, $values) || ($lastKey !== null && strcmp($lastKey, $key) >= 0)) {
-					throw new InvalidArgumentException('Torrent dictionary keys must be unique and sorted');
+				// Some older torrent creators emit unsorted keys. qBittorrent hashes the raw bytes and
+				// accepts them; aria2 is refused separately (see "canonical"). Duplicates are ambiguous.
+				if (array_key_exists($key, $values)) {
+					throw new InvalidArgumentException('Torrent dictionary keys must be unique');
 				}
-				$lastKey = $key;
 				$values[$key] = $this->decodeValue($depth + 1);
 			}
 			if ($this->offset >= $this->length || $this->data[$this->offset] !== 'e') {

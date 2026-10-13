@@ -148,6 +148,39 @@ class StorageSyncServiceIntegrationTest {
 		fclose($stream);
 	}
 
+	public function testPaddingFilesListedByTheDownloaderAreNotImported(): void {
+		$fixture = $this->createFixture(taskId: 'task-padding-1');
+		try {
+			$this->writeSource($fixture, 'bundle/a.bin', 'first');
+			$this->writeSource($fixture, 'bundle/.pad/3', "\0\0\0");
+			$this->writeSource($fixture, 'bundle/b.bin', 'second');
+			$bitComet = '_____padding_file_0_如果您看到此文件，请升级到BitComet(比特彗星)0.85或以上版本____';
+			$this->writeSource($fixture, 'bundle/' . $bitComet, "\0\0");
+			$padding = $this->taskFile($fixture, 'bundle/.pad/3', 3);
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'bundle/a.bin', 5),
+				$padding,
+				$this->taskFile($fixture, 'bundle/b.bin', 6),
+				$padding,
+				$this->taskFile($fixture, 'bundle/' . $bitComet, 2),
+			], 'bundle'));
+
+			assert($result['synced'] === true, $result['message'] ?? 'Import with padding entries should succeed');
+			assert($this->vfsFile($fixture['userRoot'], 'bundle/a.bin')->getContent() === 'first');
+			assert($this->vfsFile($fixture['userRoot'], 'bundle/b.bin')->getContent() === 'second');
+			assert(!$this->vfsFolderHas($fixture['userRoot'], 'bundle', '.pad'));
+			assert(!$this->vfsFolderHas($fixture['userRoot'], 'bundle', $bitComet));
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	private function vfsFolderHas(Folder $root, string $folder, string $name): bool {
+		$node = $root->get($folder);
+		assert($node instanceof Folder);
+		return $node->nodeExists($name);
+	}
+
 	public function testImportsIntoUserRootAndKeepsSource(): void {
 		$fixture = $this->createFixture();
 		try {
