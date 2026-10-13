@@ -21,7 +21,26 @@ services:
       storage-init:
         condition: service_completed_successfully
     networks:
-      - nextcloud_net
+      - backend_net
+      - downloader_net
+
+  # Runs Nextcloud background jobs (imports) every 5 minutes. After the first start, select
+  # "Cron" under Administration settings -> Basic settings, or run: occ background:cron
+  cron:
+    image: ${NEXTCLOUD_IMAGE:-nextcloud:34-apache}
+    restart: unless-stopped
+    entrypoint: /cron.sh
+    group_add:
+      - "${DOWNLOAD_GID:-33}"
+    volumes:
+      - nextcloud_data:/var/www/html
+      - aria2_downloads:/downloads/aria2:rw
+      - qbittorrent_downloads:/downloads/qbittorrent:rw
+    depends_on:
+      - nextcloud
+    networks:
+      - backend_net
+      - downloader_net
 
   db:
     image: mariadb:10.11
@@ -40,7 +59,7 @@ services:
       timeout: 5s
       retries: 20
     networks:
-      - nextcloud_net
+      - backend_net
 
   storage-init:
     image: alpine:3.22
@@ -70,6 +89,7 @@ services:
       - --input-file=/config/session.dat
       - --save-session=/config/session.dat
       - --save-session-interval=60
+      - --force-save=true
     volumes:
       - aria2_config:/config
       - aria2_downloads:/downloads/aria2:rw
@@ -77,7 +97,7 @@ services:
       storage-init:
         condition: service_completed_successfully
     networks:
-      - nextcloud_net
+      - downloader_net
 
   qbittorrent:
     image: qbittorrentofficial/qbittorrent-nox:${QBT_VERSION:-5.2.4-1}
@@ -98,7 +118,7 @@ services:
       storage-init:
         condition: service_completed_successfully
     networks:
-      - nextcloud_net
+      - downloader_net
 
 volumes:
   nextcloud_data:
@@ -109,5 +129,9 @@ volumes:
   qbittorrent_downloads:
 
 networks:
-  nextcloud_net:
+  backend_net:
+    driver: bridge
+  # Downloaders still need outbound internet access. This network separation does not filter
+  # their egress: block private, loopback and link-local destinations on the host firewall.
+  downloader_net:
     driver: bridge
