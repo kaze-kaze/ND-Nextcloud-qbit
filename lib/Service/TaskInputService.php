@@ -20,8 +20,9 @@ class TaskInputService {
             throw new InvalidArgumentException('Unsupported download type');
         }
         $filename = trim((string)($input['filename'] ?? ''));
+        // Invalid UTF-8 would later break JSON encoding of the user's whole task list.
         if (strlen($filename) > 255 || preg_match('/[\x00-\x1f\x7f\/\\\\]/', $filename)
-            || in_array($filename, ['.', '..'], true)) {
+            || preg_match('//u', $filename) !== 1 || in_array($filename, ['.', '..'], true)) {
             throw new InvalidArgumentException('Invalid file name');
         }
         $source = trim((string)($input[$kind] ?? ''));

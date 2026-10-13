@@ -456,6 +456,7 @@ class TaskService {
             } catch (\Throwable) {
             }
         }
-        return substr($message, 0, 1000);
+        // Cut on a character boundary so the stored message stays valid UTF-8 for JSON responses.
+        return mb_strcut($message, 0, 1000, 'UTF-8');
     }
 }

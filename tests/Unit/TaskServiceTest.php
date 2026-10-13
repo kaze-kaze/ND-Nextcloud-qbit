@@ -119,6 +119,17 @@ class TaskServiceTest {
         throw new \Exception('Expected TaskException with HTTP status ' . $status);
     }
 
+    public function testInvalidUtf8FileNameIsRejected(): void {
+        $fixture = $this->createFixture();
+        try {
+            $fixture['service']->create('alice', ['kind' => 'magnet', 'magnet' => self::MAGNET, 'filename' => "bad\xC3"]);
+            throw new \Exception('Expected an invalid UTF-8 file name to be rejected');
+        } catch (\InvalidArgumentException $e) {
+            assert($e->getMessage() === 'Invalid file name');
+        }
+        assert($fixture['repository']->getUserTasks('alice') === []);
+    }
+
     public function testRoutesBothBackendsAndChangingDefaultLeavesExistingTaskPinned(): void {
         $fixture = $this->createFixture();
         $service = $fixture['service'];
