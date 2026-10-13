@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Service;
+namespace OCA\NdDownloaderQbit\Service;
 
 use InvalidArgumentException;
 use OCP\Files\File;
@@ -135,7 +135,7 @@ class StorageSyncService {
 
             $failure = $this->classifyFailure($e);
             $this->logger->error('Failed to import a completed download into Nextcloud storage', [
-                'app' => 'nddownloader',
+                'app' => 'nddownloader_qbit',
                 'task' => $taskId !== '' ? $taskId : 'unknown',
                 'exception' => get_class($e),
                 'reason' => $failure['reason'],
@@ -218,7 +218,7 @@ class StorageSyncService {
 
         if ($failed) {
             $this->logger->warning('Source cleanup left one or more listed files untouched', [
-                'app' => 'nddownloader',
+                'app' => 'nddownloader_qbit',
                 'task' => $taskId !== '' ? $taskId : 'unknown',
             ]);
             throw new RuntimeException('Source cleanup failed; some listed files may remain');
@@ -240,7 +240,7 @@ class StorageSyncService {
             return ['success' => true, 'path' => $cleanFolder];
         } catch (Throwable $e) {
             $this->logger->error('Failed to scan Nextcloud storage path', [
-                'app' => 'nddownloader',
+                'app' => 'nddownloader_qbit',
                 'exception' => get_class($e),
             ]);
             return ['success' => false, 'error' => 'Storage scan failed.'];
@@ -276,7 +276,7 @@ class StorageSyncService {
         $localDir = $this->pathMapper->normalizeAbsolutePath((string)($backend['localDir'] ?? ''));
         $sourceDir = $this->pathMapper->normalizeAbsolutePath($sourceDir);
         $recordedSource = $taskMeta['source_dir'] ?? null;
-        $expectedSource = rtrim($downloadDir, '/') . '/nddownloader/'
+        $expectedSource = rtrim($downloadDir, '/') . '/nddownloader_qbit/'
             . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
         if ($sourceDir !== $expectedSource || $recordedSource !== $sourceDir) {
             throw new RuntimeException('Task source directory could not be verified');

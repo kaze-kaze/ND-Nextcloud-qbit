@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Service;
+namespace OCA\NdDownloaderQbit\Service;
 
 use InvalidArgumentException;
-use OCA\NdDownloader\BackgroundJob\ImportTaskJob;
-use OCA\NdDownloader\Downloader\DownloaderInterface;
-use OCA\NdDownloader\Downloader\DuplicateDownloadException;
+use OCA\NdDownloaderQbit\BackgroundJob\ImportTaskJob;
+use OCA\NdDownloaderQbit\Downloader\DownloaderInterface;
+use OCA\NdDownloaderQbit\Downloader\DuplicateDownloadException;
 use OCP\BackgroundJob\IJobList;
 use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
@@ -47,7 +47,7 @@ class TaskService {
             }
             $id = bin2hex(random_bytes(16));
             $reference = bin2hex(random_bytes(16));
-            $sourceDir = $settings['downloadDir'] . '/nddownloader/' . substr(hash('sha256', $userId), 0, 20) . '/' . $id;
+            $sourceDir = $settings['downloadDir'] . '/nddownloader_qbit/' . substr(hash('sha256', $userId), 0, 20) . '/' . $id;
             $record = [
                 'task_id' => $id, 'user_id' => $userId, 'target_folder' => $targetFolder,
                 'created_at' => time(), 'updated_at' => time(), 'synced' => false,
@@ -82,7 +82,7 @@ class TaskService {
                 $this->tasks->deleteTask($id);
                 throw $e;
             } catch (\Throwable $e) {
-                $this->logger->warning('Downloader submission could not be confirmed', ['app' => 'nddownloader', 'task' => $id]);
+                $this->logger->warning('Downloader submission could not be confirmed', ['app' => 'nddownloader_qbit', 'task' => $id]);
                 $this->tasks->updateTask($id, ['import_error' => 'Submission not confirmed; checking the downloader before retrying']);
             }
             $this->jobs->add(ImportTaskJob::class, ['taskId' => $id]);
@@ -207,7 +207,7 @@ class TaskService {
                 $this->finishRemoval($record);
             } catch (\Throwable $e) {
                 $this->tasks->updateTask($id, ['import_error' => $this->safeError($e)]);
-                $this->logger->warning('Download removal will be retried', ['app' => 'nddownloader', 'task' => $id]);
+                $this->logger->warning('Download removal will be retried', ['app' => 'nddownloader_qbit', 'task' => $id]);
             }
             return $this->tasks->getTask($id) === null;
         });
@@ -261,7 +261,7 @@ class TaskService {
                     $attempts = (int)$record['retry_count'] + 1;
                     $this->tasks->updateTask($id, ['import_state' => 'failed', 'import_error' => $this->safeError($e),
                         'retry_count' => $attempts, 'next_attempt' => time() + min(3600, 60 * (2 ** min($attempts, 6)))]);
-                    $this->logger->warning('Download import will be retried', ['app' => 'nddownloader', 'task' => $id, 'attempt' => $attempts]);
+                    $this->logger->warning('Download import will be retried', ['app' => 'nddownloader_qbit', 'task' => $id, 'attempt' => $attempts]);
                 }
             });
         } catch (\OCP\Lock\LockedException $e) {
@@ -434,7 +434,7 @@ class TaskService {
     }
 
     private function locked(string $key, callable $callback): mixed {
-        $path = hash('sha256', 'nddownloader/' . $key);
+        $path = hash('sha256', 'nddownloader_qbit/' . $key);
         $this->locks->acquireLock($path, ILockingProvider::LOCK_EXCLUSIVE);
         try {
             return $callback();

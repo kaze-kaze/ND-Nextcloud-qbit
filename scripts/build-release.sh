@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-APP_ID="nddownloader"
+APP_ID="nddownloader_qbit"
 VERSION="$(sed -nE 's#^[[:space:]]*<version>([^<]+)</version>[[:space:]]*$#\1#p' "${ROOT_DIR}/appinfo/info.xml")"
 if [[ ! "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
     echo "Invalid or missing application version." >&2

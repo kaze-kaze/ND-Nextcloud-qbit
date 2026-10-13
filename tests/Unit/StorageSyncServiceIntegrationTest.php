@@ -2,14 +2,14 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Tests\Unit;
+namespace OCA\NdDownloaderQbit\Tests\Unit;
 
-use OCA\NdDownloader\Service\DownloaderConfig;
-use OCA\NdDownloader\Service\StorageSyncService;
-use OCA\NdDownloader\Tests\Support\InMemoryConfig;
-use OCA\NdDownloader\Tests\Support\InMemoryCrypto;
-use OCA\NdDownloader\Tests\Support\InMemoryTaskOwnershipService;
-use OCA\NdDownloader\Tests\Support\TestLogger;
+use OCA\NdDownloaderQbit\Service\DownloaderConfig;
+use OCA\NdDownloaderQbit\Service\StorageSyncService;
+use OCA\NdDownloaderQbit\Tests\Support\InMemoryConfig;
+use OCA\NdDownloaderQbit\Tests\Support\InMemoryCrypto;
+use OCA\NdDownloaderQbit\Tests\Support\InMemoryTaskOwnershipService;
+use OCA\NdDownloaderQbit\Tests\Support\TestLogger;
 use OCP\Files\File;
 use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
@@ -43,8 +43,8 @@ class StorageSyncServiceIntegrationTest {
 	$tempDir = realpath(sys_get_temp_dir()) . DIRECTORY_SEPARATOR . 'nd_storage_' . bin2hex(random_bytes(8));
 		$downloadDir = '/downloads/aria2';
 		$localDir = $tempDir . DIRECTORY_SEPARATOR . 'local';
-		$sourceDir = $downloadDir . '/nddownloader/' . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
-		$sourceLocalDir = $localDir . '/nddownloader/' . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
+		$sourceDir = $downloadDir . '/nddownloader_qbit/' . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
+		$sourceLocalDir = $localDir . '/nddownloader_qbit/' . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
 		mkdir($sourceLocalDir, 0777, true);
 
 		$config = new DownloaderConfig(new InMemoryConfig(), new InMemoryCrypto());

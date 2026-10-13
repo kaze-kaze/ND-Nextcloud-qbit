@@ -2,14 +2,14 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Controller;
+namespace OCA\NdDownloaderQbit\Controller;
 
 use InvalidArgumentException;
-use OCA\NdDownloader\Service\DownloaderConfig;
-use OCA\NdDownloader\Service\DownloaderRegistry;
-use OCA\NdDownloader\Service\StorageSyncService;
-use OCA\NdDownloader\Service\TaskException;
-use OCA\NdDownloader\Service\TaskService;
+use OCA\NdDownloaderQbit\Service\DownloaderConfig;
+use OCA\NdDownloaderQbit\Service\DownloaderRegistry;
+use OCA\NdDownloaderQbit\Service\StorageSyncService;
+use OCA\NdDownloaderQbit\Service\TaskException;
+use OCA\NdDownloaderQbit\Service\TaskService;
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\UserRateLimit;
@@ -138,7 +138,7 @@ class ApiController extends Controller {
     ): DataResponse {
         return $this->respond(function () use ($downloaders, $defaultDownloader, $domainAllowlist, $domainDenylist, $allowPrivateNetwork, $maxActiveTasksPerUser): array {
             $this->requireAdmin();
-            $path = hash('sha256', 'nddownloader/submission');
+            $path = hash('sha256', 'nddownloader_qbit/submission');
             $this->locks->acquireLock($path, ILockingProvider::LOCK_EXCLUSIVE);
             try {
                 $policies = array_filter(compact('domainAllowlist', 'domainDenylist', 'allowPrivateNetwork', 'maxActiveTasksPerUser'), static fn ($value): bool => $value !== null);
@@ -194,7 +194,7 @@ class ApiController extends Controller {
         } catch (LockedException $e) {
             return new DataResponse(['success' => false, 'error' => 'Another operation is in progress; try again shortly'], 409);
         } catch (\Throwable $e) {
-            $this->logger->error('Downloader request failed', ['app' => 'nddownloader', 'exceptionType' => get_class($e)]);
+            $this->logger->error('Downloader request failed', ['app' => 'nddownloader_qbit', 'exceptionType' => get_class($e)]);
             return new DataResponse(['success' => false, 'error' => 'Downloader operation failed. Check the connection and storage settings.'], 502);
         }
     }

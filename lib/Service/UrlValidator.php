@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Service;
+namespace OCA\NdDownloaderQbit\Service;
 
 use InvalidArgumentException;
 use OCP\IConfig;
@@ -170,14 +170,14 @@ class UrlValidator {
     }
 
     private function policy(string $key, string $legacy, mixed $default): mixed {
-        $raw = (string)$this->config->getAppValue('nddownloader', 'downloaders_v2', '');
+        $raw = (string)$this->config->getAppValue('nddownloader_qbit', 'downloaders_v2', '');
         if ($raw !== '') {
             $settings = json_decode($raw, true, 32, JSON_THROW_ON_ERROR);
             if (array_key_exists($key, $settings)) {
                 return $settings[$key];
             }
         }
-        return $this->config->getAppValue('nddownloader', $legacy, $default);
+        return $this->config->getAppValue('nddownloader_qbit', $legacy, $default);
     }
 
     /**

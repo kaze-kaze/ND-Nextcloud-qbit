@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Downloader;
+namespace OCA\NdDownloaderQbit\Downloader;
 
 use InvalidArgumentException;
-use OCA\NdDownloader\Service\DownloaderConfig;
+use OCA\NdDownloaderQbit\Service\DownloaderConfig;
 use OCP\Http\Client\IClientService;
 use RuntimeException;
 use Throwable;

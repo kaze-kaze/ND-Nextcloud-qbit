@@ -4,7 +4,7 @@
     let activeConfirmation = false;
 
     function translate(message) {
-        return typeof window.t === 'function' ? window.t('nddownloader', message) : message;
+        return typeof window.t === 'function' ? window.t('nddownloader_qbit', message) : message;
     }
 
     function appendTextElement(parent, tagName, className, message) {

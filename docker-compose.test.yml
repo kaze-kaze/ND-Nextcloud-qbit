@@ -19,13 +19,13 @@ services:
     volumes:
       - nextcloud_data:/var/www/html
       - download_staging:/downloads:rw
-      - ./appinfo:/var/www/html/custom_apps/nddownloader/appinfo:ro
-      - ./lib:/var/www/html/custom_apps/nddownloader/lib:ro
-      - ./templates:/var/www/html/custom_apps/nddownloader/templates:ro
-      - ./js:/var/www/html/custom_apps/nddownloader/js:ro
-      - ./css:/var/www/html/custom_apps/nddownloader/css:ro
-      - ./img:/var/www/html/custom_apps/nddownloader/img:ro
-      - ./l10n:/var/www/html/custom_apps/nddownloader/l10n:ro
+      - ./appinfo:/var/www/html/custom_apps/nddownloader_qbit/appinfo:ro
+      - ./lib:/var/www/html/custom_apps/nddownloader_qbit/lib:ro
+      - ./templates:/var/www/html/custom_apps/nddownloader_qbit/templates:ro
+      - ./js:/var/www/html/custom_apps/nddownloader_qbit/js:ro
+      - ./css:/var/www/html/custom_apps/nddownloader_qbit/css:ro
+      - ./img:/var/www/html/custom_apps/nddownloader_qbit/img:ro
+      - ./l10n:/var/www/html/custom_apps/nddownloader_qbit/l10n:ro
     depends_on:
       db:
         condition: service_healthy

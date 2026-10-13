@@ -14,12 +14,12 @@
   },
   "autoload": {
     "psr-4": {
-      "OCA\\NdDownloader\\": "lib/"
+      "OCA\\NdDownloaderQbit\\": "lib/"
     }
   },
   "autoload-dev": {
     "psr-4": {
-      "OCA\\NdDownloader\\Tests\\": "tests/"
+      "OCA\\NdDownloaderQbit\\Tests\\": "tests/"
     }
   },
   "scripts": {

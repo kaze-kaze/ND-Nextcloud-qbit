@@ -58,7 +58,7 @@ start_project() {
 	local project_name nextcloud_port
 	project_name="nddit-$(date +%s)-$$-$((RANDOM * 32768 + RANDOM))"
 	compose "$project_name" up --detach --build --wait
-	compose "$project_name" exec -T --user www-data nextcloud php occ app:enable nddownloader >/dev/null
+	compose "$project_name" exec -T --user www-data nextcloud php occ app:enable nddownloader_qbit >/dev/null
 	compose "$project_name" exec -T --user www-data nextcloud php occ config:system:set allow_local_remote_servers --type=boolean --value=true >/dev/null
 	nextcloud_port="$(compose "$project_name" port nextcloud 80 | awk -F: '{print $NF}')"
 	echo "Integration stack is ready."

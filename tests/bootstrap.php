@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace {
     spl_autoload_register(function (string $class) {
-        $prefix = 'OCA\\NdDownloader\\';
+        $prefix = 'OCA\\NdDownloaderQbit\\';
         $baseDir = __DIR__ . '/../lib/';
 
         $len = strlen($prefix);
@@ -312,8 +312,8 @@ namespace Psr\Log {
     }
 }
 
-namespace OCA\NdDownloader\Tests\Support {
-    use OCA\NdDownloader\Service\TaskOwnershipService;
+namespace OCA\NdDownloaderQbit\Tests\Support {
+    use OCA\NdDownloaderQbit\Service\TaskOwnershipService;
     use OCP\IConfig;
     use OCP\Security\ICrypto;
     use Psr\Log\LoggerInterface;

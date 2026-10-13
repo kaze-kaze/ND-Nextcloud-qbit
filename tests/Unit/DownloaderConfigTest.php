@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Tests\Unit;
+namespace OCA\NdDownloaderQbit\Tests\Unit;
 
-use OCA\NdDownloader\Service\DownloaderConfig;
+use OCA\NdDownloaderQbit\Service\DownloaderConfig;
 use OCP\IConfig;
 use OCP\Security\ICrypto;
 use RuntimeException;

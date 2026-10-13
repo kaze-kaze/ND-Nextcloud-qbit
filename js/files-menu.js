@@ -53,8 +53,8 @@
 
     function getApiUrl(endpoint) {
         return window.OC && typeof window.OC.generateUrl === 'function'
-            ? window.OC.generateUrl('/apps/nddownloader' + endpoint)
-            : '/apps/nddownloader' + endpoint;
+            ? window.OC.generateUrl('/apps/nddownloader_qbit' + endpoint)
+            : '/apps/nddownloader_qbit' + endpoint;
     }
 
     async function requestJson(url, options, timeoutMs) {

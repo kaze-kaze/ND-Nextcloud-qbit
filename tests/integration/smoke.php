@@ -2,13 +2,13 @@
 
 declare(strict_types=1);
 
-use OCA\NdDownloader\Downloader\DownloaderInterface;
-use OCA\NdDownloader\BackgroundJob\ImportTaskJob;
-use OCA\NdDownloader\Service\DownloaderConfig;
-use OCA\NdDownloader\Service\DownloaderRegistry;
-use OCA\NdDownloader\Service\TaskException;
-use OCA\NdDownloader\Service\TaskOwnershipService;
-use OCA\NdDownloader\Service\TaskService;
+use OCA\NdDownloaderQbit\Downloader\DownloaderInterface;
+use OCA\NdDownloaderQbit\BackgroundJob\ImportTaskJob;
+use OCA\NdDownloaderQbit\Service\DownloaderConfig;
+use OCA\NdDownloaderQbit\Service\DownloaderRegistry;
+use OCA\NdDownloaderQbit\Service\TaskException;
+use OCA\NdDownloaderQbit\Service\TaskOwnershipService;
+use OCA\NdDownloaderQbit\Service\TaskService;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\BackgroundJob\IJobList;
 use OCP\Files\File;
@@ -107,7 +107,7 @@ set_exception_handler(static function (Throwable $error) use ($ariaSecret, $qbtP
 	fwrite(STDERR, '[FAIL] ' . implode(' <- ', $details) . "\n");
 	exit(1);
 });
-$application = new \OCA\NdDownloader\AppInfo\Application();
+$application = new \OCA\NdDownloaderQbit\AppInfo\Application();
 $app = $application->getContainer();
 $config = $app->get(DownloaderConfig::class);
 $config->save([
@@ -192,7 +192,7 @@ $aria = $tasks->create($uid, ['kind' => 'url', 'url' => FIXTURE_URL, 'filename' 
 waitForTask($tasks, $uid, $aria['id'], static fn (array $task): bool => $task['downloadComplete'], 'aria2 HTTP download');
 $runImportJob($aria['id']);
 $waitForImport($aria['id']);
-$ariaSource = '/downloads/aria2/nddownloader/' . $userHash . '/' . $aria['id'] . '/aria2-http.txt';
+$ariaSource = '/downloads/aria2/nddownloader_qbit/' . $userHash . '/' . $aria['id'] . '/aria2-http.txt';
 checkImported($tasks, $records, $root, $uid, $aria['id'], $ariaFolder, 'aria2-http.txt', $payload, $ariaSource);
 
 try {
@@ -221,7 +221,7 @@ $qbtDone = waitForTask($tasks, $uid, $qbt['id'],
 checkSmoke($qbtDone['bytesDone'] === 26, 'qBittorrent webseed download was not exactly 26 bytes');
 $runImportJob($qbt['id']);
 $waitForImport($qbt['id']);
-$qbtSource = '/downloads/qbittorrent/nddownloader/' . $userHash . '/' . $qbt['id'] . '/' . $torrentName;
+$qbtSource = '/downloads/qbittorrent/nddownloader_qbit/' . $userHash . '/' . $qbt['id'] . '/' . $torrentName;
 $qbtImported = checkImported($tasks, $records, $root, $uid, $qbt['id'], $qbtFolder, $torrentName, $payload, $qbtSource);
 checkSmoke($qbtImported['seeding'] === true, 'qBittorrent did not continue seeding after import');
 

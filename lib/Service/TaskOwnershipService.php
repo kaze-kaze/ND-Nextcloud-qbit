@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Service;
+namespace OCA\NdDownloaderQbit\Service;
 
 use InvalidArgumentException;
 use OCP\DB\QueryBuilder\IQueryBuilder;
@@ -22,12 +22,12 @@ class TaskOwnershipService {
         foreach ($task as $key => $value) {
             $values[$key] = $qb->createNamedParameter($value, $this->parameterType($value));
         }
-        $qb->insert('nddownloader_tasks')->values($values)->executeStatement();
+        $qb->insert('ndqbit_tasks')->values($values)->executeStatement();
     }
 
     public function getTask(string $taskId): ?array {
         $qb = $this->db->getQueryBuilder();
-        $result = $qb->select('*')->from('nddownloader_tasks')
+        $result = $qb->select('*')->from('ndqbit_tasks')
             ->where($qb->expr()->eq('task_id', $qb->createNamedParameter($taskId)))->executeQuery();
         $row = $result->fetchAssociative();
         $result->closeCursor();
@@ -36,7 +36,7 @@ class TaskOwnershipService {
 
     public function findByBackend(string $downloader, string $instance, string $backendId): ?array {
         $qb = $this->db->getQueryBuilder();
-        $result = $qb->select('*')->from('nddownloader_tasks')
+        $result = $qb->select('*')->from('ndqbit_tasks')
             ->where($qb->expr()->eq('downloader', $qb->createNamedParameter($downloader)))
             ->andWhere($qb->expr()->eq('backend_instance', $qb->createNamedParameter($instance)))
             ->andWhere($qb->expr()->eq('backend_id', $qb->createNamedParameter($backendId)))->executeQuery();
@@ -52,7 +52,7 @@ class TaskOwnershipService {
 
     public function getUserTasks(string $userId): array {
         $qb = $this->db->getQueryBuilder();
-        $result = $qb->select('*')->from('nddownloader_tasks')
+        $result = $qb->select('*')->from('ndqbit_tasks')
             ->where($qb->expr()->eq('user_id', $qb->createNamedParameter($userId)))
             ->orderBy('created_at', 'DESC')->addOrderBy('id', 'DESC')->executeQuery();
         $rows = $result->fetchAllAssociative();
@@ -66,7 +66,7 @@ class TaskOwnershipService {
 
     public function getPendingTasks(int $limit = 100): array {
         $qb = $this->db->getQueryBuilder();
-        $result = $qb->select('*')->from('nddownloader_tasks')
+        $result = $qb->select('*')->from('ndqbit_tasks')
             ->where($qb->expr()->neq('downloader', $qb->createNamedParameter('legacy')))
             ->andWhere($qb->expr()->orX(
                 $qb->expr()->neq('import_state', $qb->createNamedParameter('imported')),
@@ -82,7 +82,7 @@ class TaskOwnershipService {
     public function updateTask(string $taskId, array $fields): void {
         $fields['updated_at'] = time();
         $qb = $this->db->getQueryBuilder();
-        $qb->update('nddownloader_tasks');
+        $qb->update('ndqbit_tasks');
         foreach ($fields as $key => $value) {
             if (!in_array($key, self::FIELDS, true)) {
                 throw new InvalidArgumentException('Unsupported task field: ' . $key);
@@ -98,7 +98,7 @@ class TaskOwnershipService {
 
     public function deleteTask(string $taskId): void {
         $qb = $this->db->getQueryBuilder();
-        $qb->delete('nddownloader_tasks')
+        $qb->delete('ndqbit_tasks')
             ->where($qb->expr()->eq('task_id', $qb->createNamedParameter($taskId)))->executeStatement();
     }
 

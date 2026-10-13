@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\BackgroundJob;
+namespace OCA\NdDownloaderQbit\BackgroundJob;
 
-use OCA\NdDownloader\Service\TaskService;
+use OCA\NdDownloaderQbit\Service\TaskService;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\BackgroundJob\TimedJob;
 

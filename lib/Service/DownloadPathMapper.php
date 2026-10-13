@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Service;
+namespace OCA\NdDownloaderQbit\Service;
 
 use InvalidArgumentException;
 use RuntimeException;

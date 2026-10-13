@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Service;
+namespace OCA\NdDownloaderQbit\Service;
 
 use InvalidArgumentException;
 use OCP\IConfig;
@@ -10,7 +10,7 @@ use OCP\Security\ICrypto;
 use RuntimeException;
 
 class DownloaderConfig {
-    public const APP_ID = 'nddownloader';
+    public const APP_ID = 'nddownloader_qbit';
     private const KEY = 'downloaders_v2';
     public const IDS = ['aria2', 'qbittorrent'];
 

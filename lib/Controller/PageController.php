@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Controller;
+namespace OCA\NdDownloaderQbit\Controller;
 
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
@@ -19,11 +19,11 @@ class PageController extends Controller {
     #[NoAdminRequired]
     #[NoCSRFRequired]
     public function index(): TemplateResponse {
-        $response = new TemplateResponse('nddownloader', 'main', [], 'user');
-        Util::addScript('nddownloader', 'delete-confirmation');
-        Util::addScript('nddownloader', 'app');
-        Util::addStyle('nddownloader', 'delete-confirmation');
-        Util::addStyle('nddownloader', 'style');
+        $response = new TemplateResponse('nddownloader_qbit', 'main', [], 'user');
+        Util::addScript('nddownloader_qbit', 'delete-confirmation');
+        Util::addScript('nddownloader_qbit', 'app');
+        Util::addStyle('nddownloader_qbit', 'delete-confirmation');
+        Util::addStyle('nddownloader_qbit', 'style');
 
         return $response;
     }

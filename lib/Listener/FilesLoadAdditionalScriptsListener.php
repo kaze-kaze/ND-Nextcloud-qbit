@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Listener;
+namespace OCA\NdDownloaderQbit\Listener;
 
 use OCA\Files\Event\LoadAdditionalScriptsEvent;
 use OCP\EventDispatcher\Event;
@@ -30,9 +30,9 @@ class FilesLoadAdditionalScriptsListener implements IEventListener {
             return;
         }
 
-        Util::addScript('nddownloader', 'delete-confirmation');
-        Util::addScript('nddownloader', 'files-menu');
-        Util::addStyle('nddownloader', 'delete-confirmation');
-        Util::addStyle('nddownloader', 'files-menu');
+        Util::addScript('nddownloader_qbit', 'delete-confirmation');
+        Util::addScript('nddownloader_qbit', 'files-menu');
+        Util::addStyle('nddownloader_qbit', 'delete-confirmation');
+        Util::addStyle('nddownloader_qbit', 'files-menu');
     }
 }

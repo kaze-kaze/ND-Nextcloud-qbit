@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Service;
+namespace OCA\NdDownloaderQbit\Service;
 
 use InvalidArgumentException;
-use OCA\NdDownloader\Downloader\Aria2Client;
-use OCA\NdDownloader\Downloader\DownloaderInterface;
-use OCA\NdDownloader\Downloader\QbittorrentClient;
+use OCA\NdDownloaderQbit\Downloader\Aria2Client;
+use OCA\NdDownloaderQbit\Downloader\DownloaderInterface;
+use OCA\NdDownloaderQbit\Downloader\QbittorrentClient;
 use RuntimeException;
 
 class DownloaderRegistry {

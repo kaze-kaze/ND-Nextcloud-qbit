@@ -2,14 +2,14 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Tests\Unit;
+namespace OCA\NdDownloaderQbit\Tests\Unit;
 
 use InvalidArgumentException;
-use OCA\NdDownloader\Downloader\Aria2Client;
-use OCA\NdDownloader\Downloader\DuplicateDownloadException;
-use OCA\NdDownloader\Downloader\QbittorrentClient;
-use OCA\NdDownloader\Downloader\TorrentInput;
-use OCA\NdDownloader\Service\DownloaderConfig;
+use OCA\NdDownloaderQbit\Downloader\Aria2Client;
+use OCA\NdDownloaderQbit\Downloader\DuplicateDownloadException;
+use OCA\NdDownloaderQbit\Downloader\QbittorrentClient;
+use OCA\NdDownloaderQbit\Downloader\TorrentInput;
+use OCA\NdDownloaderQbit\Service\DownloaderConfig;
 use OCP\Http\Client\IClientService;
 use OCP\IConfig;
 use OCP\Security\ICrypto;

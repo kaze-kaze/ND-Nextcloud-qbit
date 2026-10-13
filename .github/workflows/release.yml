@@ -34,8 +34,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            build/nddownloader*.tar.gz
-            build/nddownloader*.sha256
+            build/nddownloader_qbit*.tar.gz
+            build/nddownloader_qbit*.sha256
           fail_on_unmatched_files: true
           draft: true
           generate_release_notes: true

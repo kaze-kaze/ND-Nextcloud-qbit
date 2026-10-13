@@ -2,15 +2,15 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Tests\Unit;
+namespace OCA\NdDownloaderQbit\Tests\Unit;
 
 use InvalidArgumentException;
-use OCA\NdDownloader\Service\StorageSyncService;
-use OCA\NdDownloader\Service\DownloaderConfig;
-use OCA\NdDownloader\Tests\Support\InMemoryConfig;
-use OCA\NdDownloader\Tests\Support\InMemoryCrypto;
-use OCA\NdDownloader\Tests\Support\InMemoryTaskOwnershipService;
-use OCA\NdDownloader\Tests\Support\TestLogger;
+use OCA\NdDownloaderQbit\Service\StorageSyncService;
+use OCA\NdDownloaderQbit\Service\DownloaderConfig;
+use OCA\NdDownloaderQbit\Tests\Support\InMemoryConfig;
+use OCA\NdDownloaderQbit\Tests\Support\InMemoryCrypto;
+use OCA\NdDownloaderQbit\Tests\Support\InMemoryTaskOwnershipService;
+use OCA\NdDownloaderQbit\Tests\Support\TestLogger;
 use OCP\Files\IRootFolder;
 
 class StorageSyncServiceTest {

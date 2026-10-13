@@ -44,7 +44,7 @@
     const getRequestToken = () => window.oc_requesttoken || (window.OC && window.OC.requestToken) || document.head?.dataset?.requesttoken || '';
 
     const getApiUrl = (endpoint) => {
-        const prefix = '/apps/nddownloader';
+        const prefix = '/apps/nddownloader_qbit';
         return window.OC && typeof window.OC.generateUrl === 'function'
             ? window.OC.generateUrl(prefix + endpoint)
             : prefix + endpoint;

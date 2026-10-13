@@ -2,11 +2,11 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Tests\Unit;
+namespace OCA\NdDownloaderQbit\Tests\Unit;
 
 use InvalidArgumentException;
-use OCA\NdDownloader\Service\TaskInputService;
-use OCA\NdDownloader\Service\UrlValidator;
+use OCA\NdDownloaderQbit\Service\TaskInputService;
+use OCA\NdDownloaderQbit\Service\UrlValidator;
 use OCP\Http\Client\IClientService;
 use OCP\IConfig;
 

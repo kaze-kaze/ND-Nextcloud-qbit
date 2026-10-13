@@ -14,8 +14,8 @@
     const getRequestToken = () => window.oc_requesttoken || (window.OC && window.OC.requestToken) || document.head?.dataset?.requesttoken || '';
 
     const getApiUrl = (endpoint) => window.OC && typeof window.OC.generateUrl === 'function'
-        ? window.OC.generateUrl('/apps/nddownloader' + endpoint)
-        : '/apps/nddownloader' + endpoint;
+        ? window.OC.generateUrl('/apps/nddownloader_qbit' + endpoint)
+        : '/apps/nddownloader_qbit' + endpoint;
 
     const requestJson = async (endpoint, options) => {
         const response = await fetch(getApiUrl(endpoint), Object.assign({}, options || {}, {

@@ -1,5 +1,5 @@
 OC.L10N.register(
-    "nddownloader",
+    "nddownloader_qbit",
     {
     "ND Downloader" : "ND Downloader",
     "Download with ND" : "Download with ND",

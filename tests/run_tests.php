@@ -25,7 +25,7 @@ foreach ($testFiles as $testFile) {
 
 $testClasses = [];
 foreach (get_declared_classes() as $className) {
-	if (!str_starts_with($className, 'OCA\\NdDownloader\\Tests\\Unit\\')
+	if (!str_starts_with($className, 'OCA\\NdDownloaderQbit\\Tests\\Unit\\')
 		|| !str_ends_with($className, 'Test')) {
 		continue;
 	}

@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use OCA\NdDownloader\AppInfo\Application;
-use OCA\NdDownloader\Service\TaskOwnershipService;
+use OCA\NdDownloaderQbit\AppInfo\Application;
+use OCA\NdDownloaderQbit\Service\TaskOwnershipService;
 use OCP\IUserManager;
 
 // Run only inside the disposable integration stack. No credentials leave this process.
@@ -73,10 +73,10 @@ try {
     if (!in_array($response[0], [302, 303], true)) {
         throw new RuntimeException('Temporary user login failed');
     }
-    $page = $request('GET', '/apps/nddownloader/');
+    $page = $request('GET', '/apps/nddownloader_qbit_qbit/');
     $expectStatus($page, 200, 'Downloads page');
     $token = $tokenFromHtml($page[1]);
-    $settings = $request('GET', '/apps/nddownloader/api/settings', null, $token);
+    $settings = $request('GET', '/apps/nddownloader_qbit_qbit/api/settings', null, $token);
     $expectStatus($settings, 200, 'Non-admin settings');
     $data = json_decode($settings[1], true, 512, JSON_THROW_ON_ERROR);
     if (($data['isAdmin'] ?? true) !== false || count($data['downloaders'] ?? []) !== 2) {
@@ -89,19 +89,19 @@ try {
             }
         }
     }
-    $listing = $request('GET', '/apps/nddownloader/api/tasks', null, $token);
+    $listing = $request('GET', '/apps/nddownloader_qbit_qbit/api/tasks', null, $token);
     $expectStatus($listing, 200, 'Non-admin task list');
     if ((json_decode($listing[1], true, 512, JSON_THROW_ON_ERROR)['tasks'] ?? null) !== []) {
         throw new RuntimeException('New user can see other users task records');
     }
-    $base = '/apps/nddownloader/api/tasks/' . $foreignId;
+    $base = '/apps/nddownloader_qbit_qbit/api/tasks/' . $foreignId;
     $expectStatus($request('GET', $base, null, $token), 404, 'Cross-user lookup');
     foreach (['pause', 'resume', 'sync', 'delete'] as $action) {
         $expectStatus($request('POST', $base . '/' . $action, [], $token), 404, 'Cross-user ' . $action);
     }
-    $expectStatus($request('POST', '/apps/nddownloader/api/settings',
+    $expectStatus($request('POST', '/apps/nddownloader_qbit_qbit/api/settings',
         ['domainDenylist' => 'non-admin-change.invalid'], $token), 403, 'Non-admin settings save');
-    $expectStatus($request('POST', '/apps/nddownloader/api/settings/test',
+    $expectStatus($request('POST', '/apps/nddownloader_qbit_qbit/api/settings/test',
         ['downloader' => 'aria2'], $token), 403, 'Non-admin connection test');
     fwrite(STDOUT, "[PASS] Real non-admin HTTP session: redacted settings, isolated list, cross-user actions rejected, administrator settings protected.\n");
 } finally {

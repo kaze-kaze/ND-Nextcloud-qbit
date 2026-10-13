@@ -2,7 +2,7 @@
 
 A fork of ND Downloader with **native aria2 and qBittorrent backends**. Configure both downloaders, choose one when adding a task, and use a shared task list and background import workflow.
 
-This is a breaking 2.0 upgrade from the original ND/Motrix `/mdxp` integration. It keeps the `nddownloader` app ID; see the migration notes before upgrading.
+This fork uses its own app ID, `nddownloader_qbit` (namespace `OCA\NdDownloaderQbit`, table `ndqbit_tasks`), so it is never replaced by updates of the upstream `nddownloader` App Store app. Do not enable both apps at the same time: their Files integrations use the same browser-side names. See the migration notes if you used the upstream app.
 
 ## Features
 
@@ -41,7 +41,7 @@ Torrent metadata uploads and remote torrent responses are limited to 5 MiB. qBit
 ## Install and configure
 
 1. Build an archive with `bash scripts/build-release.sh`, or obtain a release archive from this fork.
-2. Install the `nddownloader` directory under your Nextcloud custom app directory and enable the app. Back up the application database and configuration before upgrading an existing installation.
+2. Install the `nddownloader_qbit` directory under your Nextcloud custom app directory (for example `custom_apps/nddownloader_qbit`) and enable it with `occ app:enable nddownloader_qbit`. Back up the application database and configuration before upgrading an existing installation.
 3. Open **Administration settings → Additional settings → ND Downloader**.
 4. Enable and configure either or both downloaders, save all settings, then use each **Test saved connection** button.
 5. Configure system cron and verify a small download is imported with the browser closed.
@@ -67,7 +67,7 @@ A successful API connection does not transfer downloaded files to Nextcloud. Nex
 
 For example, mount `/srv/downloads/aria2` as `/downloads` in aria2 and as `/downloads/aria2` in Nextcloud. Mount `/srv/downloads/qbittorrent` as `/downloads` in qBittorrent and as `/downloads/qbittorrent` in Nextcloud. Set the two directory fields accordingly. Both paths must be absolute and refer to the same files from their respective containers.
 
-Each task uses its own directory below `<downloader directory>/nddownloader/<user namespace>/<task ID>`. The app rejects unexpected paths, symlinks, special files, and tasks moved outside their assigned directory. Do not point staging at a Nextcloud user's internal data directory.
+Each task uses its own directory below `<downloader directory>/nddownloader_qbit/<user namespace>/<task ID>`. The app rejects unexpected paths, symlinks, special files, and tasks moved outside their assigned directory. Do not point staging at a Nextcloud user's internal data directory.
 
 Use a shared filesystem group and a group-readable/writable umask such as `002`. The Nextcloud PHP and cron processes need read/traverse access for importing, and write access when explicitly deleting source data. Files are copied through the Nextcloud filesystem API; the source and imported copy normally consume storage twice. Large imports also require enough quota and temporary destination space.
 
@@ -99,15 +99,16 @@ URL checks apply to submitted direct URLs and remote torrent metadata URLs. IPv4
 
 These checks are not a network sandbox. Torrent trackers, peers, and webseeds, and DNS changes between validation and use, are outside the guarantee of the URL validator. Apply network-level egress controls to downloaders when that boundary is required. Downloader credentials are sent only to the configured backend endpoint, never to a torrent metadata URL.
 
-## Upgrade from ND Downloader 1.x
+## Migrating from the upstream `nddownloader` app
+
+`nddownloader_qbit` is a separate app with its own settings and task table; nothing is taken over from the upstream `nddownloader` app (or from this fork's 2.0.x releases, which still used that ID).
 
 1. Back up the Nextcloud database, app configuration, and staging data.
-2. Finish or record tasks still managed by the old ND/Motrix server before upgrading.
-3. Install version 2.0 and let Nextcloud run the database migration.
-4. Enter native aria2 and/or qBittorrent settings. The old `/mdxp` URL and token are not automatically converted.
-5. Old rows remain marked **Legacy**. They can be removed from app history without deleting files, but cannot be controlled or automatically imported through a new backend. Re-add required downloads deliberately.
+2. Finish or record downloads still managed by the old app, then disable it: `occ app:disable nddownloader`.
+3. Install and enable `nddownloader_qbit`, and enter the aria2 and/or qBittorrent settings again.
+4. Re-add downloads that are still needed. Files already imported into Nextcloud are not affected.
 
-This fork retains upstream author credits and the `nddownloader` ID. It cannot be installed alongside another app with that same ID. Local build artifacts are unsigned; neither the retained ID nor upstream screenshots imply an independently registered or signed App Store release. See `docs/RELEASING.md` for release boundaries.
+This fork retains upstream author credits. Local build artifacts are unsigned; upstream screenshots do not imply an independently registered or signed App Store release. See `docs/RELEASING.md` for release boundaries.
 
 ## Development and verification
 

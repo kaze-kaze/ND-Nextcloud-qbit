@@ -2,18 +2,18 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Tests\Unit;
+namespace OCA\NdDownloaderQbit\Tests\Unit;
 
-use OCA\NdDownloader\Downloader\DownloaderInterface;
-use OCA\NdDownloader\Downloader\DuplicateDownloadException;
-use OCA\NdDownloader\Service\DownloaderConfig;
-use OCA\NdDownloader\Service\DownloaderRegistry;
-use OCA\NdDownloader\Service\StorageSyncService;
-use OCA\NdDownloader\Service\TaskException;
-use OCA\NdDownloader\Service\TaskInputService;
-use OCA\NdDownloader\Service\TaskOwnershipService;
-use OCA\NdDownloader\Service\TaskService;
-use OCA\NdDownloader\Service\UrlValidator;
+use OCA\NdDownloaderQbit\Downloader\DownloaderInterface;
+use OCA\NdDownloaderQbit\Downloader\DuplicateDownloadException;
+use OCA\NdDownloaderQbit\Service\DownloaderConfig;
+use OCA\NdDownloaderQbit\Service\DownloaderRegistry;
+use OCA\NdDownloaderQbit\Service\StorageSyncService;
+use OCA\NdDownloaderQbit\Service\TaskException;
+use OCA\NdDownloaderQbit\Service\TaskInputService;
+use OCA\NdDownloaderQbit\Service\TaskOwnershipService;
+use OCA\NdDownloaderQbit\Service\TaskService;
+use OCA\NdDownloaderQbit\Service\UrlValidator;
 use OCP\BackgroundJob\IJobList;
 use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
@@ -87,7 +87,7 @@ class TaskServiceTest {
     ): array {
         $config = $fixture['config'];
         $backend = $config->getBackend($downloader);
-        $sourceDir = $backend['downloadDir'] . '/nddownloader/' . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
+        $sourceDir = $backend['downloadDir'] . '/nddownloader_qbit/' . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
         $record = array_replace([
             'task_id' => $taskId, 'user_id' => $userId, 'target_folder' => '',
             'created_at' => time() - 600, 'updated_at' => time() - 600, 'synced' => false,
@@ -279,9 +279,9 @@ class TaskServiceTest {
 
     public function testImportsUseExclusiveLockScopedToUserAndTargetFolder(): void {
         $fixture = $this->createFixture();
-        $target = hash('sha256', 'nddownloader/destination:alice:Movies');
-        $otherTarget = hash('sha256', 'nddownloader/destination:alice:Pictures');
-        $otherUser = hash('sha256', 'nddownloader/destination:bob:Movies');
+        $target = hash('sha256', 'nddownloader_qbit/destination:alice:Movies');
+        $otherTarget = hash('sha256', 'nddownloader_qbit/destination:alice:Pictures');
+        $otherUser = hash('sha256', 'nddownloader_qbit/destination:bob:Movies');
 
         $this->seedTask($fixture, 'alice-movie-1', 'alice', 'aria2', 'remote-movie-1', [
             'status' => 'completed', 'downloadComplete' => true,
@@ -311,7 +311,7 @@ class TaskServiceTest {
     public function testRemovalWaitsForBackendConfirmationAndPreservesNextcloudFilesByDefault(): void {
         $fixture = $this->createFixture();
         $record = $this->seedTask($fixture, remoteChanges: [
-            'files' => [['path' => '/downloads/nddownloader/source/example.bin', 'relativePath' => 'example.bin', 'size' => 4]],
+            'files' => [['path' => '/downloads/nddownloader_qbit/source/example.bin', 'relativePath' => 'example.bin', 'size' => 4]],
         ], recordChanges: ['target_folder' => 'Movies']);
         $fixture['aria2']->keepAfterRemove = true;
         $fixture['storage']->nextcloudFiles['alice/Movies/example.bin'] = 'already imported';
@@ -368,7 +368,7 @@ class TaskServiceTest {
     public function testSourceFilesAreDeletedOnlyAfterBackendRemovalIsConfirmed(): void {
         $fixture = $this->createFixture();
         $record = $this->seedTask($fixture, remoteChanges: [
-            'files' => [['path' => '/downloads/nddownloader/source/example.bin', 'relativePath' => 'example.bin', 'size' => 4]],
+            'files' => [['path' => '/downloads/nddownloader_qbit/source/example.bin', 'relativePath' => 'example.bin', 'size' => 4]],
         ]);
         $fixture['aria2']->keepAfterRemove = true;
 

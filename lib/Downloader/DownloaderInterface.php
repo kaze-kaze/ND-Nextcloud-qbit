@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace OCA\NdDownloader\Downloader;
+namespace OCA\NdDownloaderQbit\Downloader;
 
 interface DownloaderInterface {
 	public function getId(): string;
