@@ -5,6 +5,7 @@
     'use strict';
 
     const MAX_TORRENT_BYTES = 5 * 1024 * 1024;
+    const POLL_INTERVAL_MS = 5000;
     // Adding a remote torrent URL makes the server fetch it (up to 20 s) before contacting the downloader.
     const ADD_TASK_TIMEOUT_MS = 60000;
     const ACTIVE_STATUSES = new Set(['submitting', 'metadata', 'downloading', 'queued', 'checking', 'moving']);
@@ -484,6 +485,7 @@
                 allTasks = tasks;
                 renderTasks();
                 updateCounts();
+                updateSpeedTotals(tasks);
                 const errorBox = document.getElementById('nddownloader-error');
                 if (errorBox) errorBox.classList.add('hidden');
                 return tasks;
@@ -500,17 +502,17 @@
         return tasksRequest;
     };
 
-    const fetchStats = async () => {
-        try {
-            const data = await fetchJson(getApiUrl('/api/stats'));
-            if (!data.success || !data.stats) return;
-            const down = document.getElementById('speed-download');
-            const up = document.getElementById('speed-upload');
-            if (down) down.textContent = formatSpeed(data.stats.totalDownloadSpeed || 0);
-            if (up) up.textContent = formatSpeed(data.stats.totalUploadSpeed || 0);
-        } catch (_) {
-            // Task status remains available even if aggregate speed stats are temporarily unavailable.
-        }
+    // Totals come from the task list itself, so polling needs one request instead of two.
+    const updateSpeedTotals = (tasks) => {
+        const totals = tasks.reduce((sum, task) => {
+            sum.down += Number(task.speedBps) || 0;
+            sum.up += Number(task.uploadSpeedBps) || 0;
+            return sum;
+        }, { down: 0, up: 0 });
+        const down = document.getElementById('speed-download');
+        const up = document.getElementById('speed-upload');
+        if (down) down.textContent = formatSpeed(totals.down);
+        if (up) up.textContent = formatSpeed(totals.up);
     };
 
     const performTaskAction = async (taskId, action, body) => {
@@ -742,7 +744,7 @@
                 renderTasks();
             });
         });
-        document.getElementById('btn-refresh')?.addEventListener('click', () => { fetchTasks(); fetchStats(); loadSettings(); });
+        document.getElementById('btn-refresh')?.addEventListener('click', () => { fetchTasks(); loadSettings(); });
         document.getElementById('btn-new-task')?.addEventListener('click', async () => {
             if (!settingsData) await loadSettings();
             document.getElementById('modal-add-task').classList.remove('hidden');
@@ -798,8 +800,9 @@
 
         loadSettings();
         fetchTasks();
-        fetchStats();
-        pollTimer = window.setInterval(() => { fetchTasks(); fetchStats(); }, 3000);
+        // Background tabs stop polling; returning to the tab refreshes immediately.
+        pollTimer = window.setInterval(() => { if (!document.hidden) fetchTasks(); }, POLL_INTERVAL_MS);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) fetchTasks(); });
         window.addEventListener('beforeunload', () => { if (pollTimer) window.clearInterval(pollTimer); });
     };
 

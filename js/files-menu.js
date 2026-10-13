@@ -819,8 +819,8 @@
                 pollInterval = null;
                 return;
             }
-            pollTasks();
-        }, 2500);
+            if (!document.hidden) pollTasks();
+        }, 4000);
     }
 
     async function testSavedConnection() {
