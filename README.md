@@ -45,6 +45,7 @@ Torrent metadata uploads and remote torrent responses are limited to 5 MiB. qBit
 3. Open **Administration settings → Additional settings → ND Downloader**.
 4. Enable and configure either or both downloaders, save all settings, then use each **Test saved connection** button.
 5. Configure system cron and verify a small download is imported with the browser closed.
+6. Consider limiting the app to trusted users under **Apps → ND Downloader → Limit to groups**: every user who can submit downloads can make the downloaders contact arbitrary hosts (see *URL policies and network boundaries*).
 
 ### Downloader settings
 
@@ -59,7 +60,7 @@ The endpoint is reached by the Nextcloud server, not the browser. aria2 uses its
 
 Credentials are encrypted using Nextcloud `ICrypto` and are never returned to the settings page. Leave a secret/password field blank to retain its saved value; use the explicit clear checkbox to remove it. If encryption fails, saving fails instead of storing plaintext. Ordinary users receive downloader names and capabilities, not connection details or credentials.
 
-For container-to-container endpoints, Nextcloud may also need `'allow_local_remote_servers' => true` in `config.php`. This is distinct from the app's **Allow private network downloads** policy, which governs user-submitted source URLs.
+Endpoints on loopback, a LAN or a container network work without changing `config.php`: the app allows local addresses only for its own requests to the administrator-configured endpoint. Do **not** enable Nextcloud's global `allow_local_remote_servers` for this app; it would switch off Nextcloud's protection against requests to internal hosts for every feature, including this app's retrieval of user-supplied torrent URLs. The app's **Allow private network downloads** policy is separate and only governs user-submitted source URLs.
 
 ### Shared directories and permissions
 
@@ -95,9 +96,17 @@ Keep downloader sessions persistent. For aria2, configure session loading/saving
 
 Administrators can set domain allow/deny lists, private-network access, and a per-user active-task limit shared across both downloaders. Settings are saved together so policy changes are applied consistently.
 
-URL checks apply to submitted direct URLs and remote torrent metadata URLs. IPv4-mapped IPv6 literals and DNS answers use the same policy as their embedded IPv4 address, regardless of textual spelling. Loopback, unspecified, link-local metadata, multicast, and reserved IPv4 targets remain blocked. Private subnets and the shared `100.64.0.0/10` range require the private-network setting. HTTP redirects are disabled for direct aria2 downloads and qBittorrent metadata retrieval: submit the final URL instead.
+URL checks apply to submitted direct URLs and remote torrent metadata URLs. IPv4-mapped IPv6 literals and DNS answers use the same policy as their embedded IPv4 address, regardless of textual spelling. Loopback, unspecified, link-local metadata, multicast, and reserved IPv4 targets remain blocked. Private subnets and the shared `100.64.0.0/10` range require the private-network setting. Remote torrent metadata for qBittorrent is fetched by Nextcloud without following redirects, with Nextcloud's own internal-host protection still active; the private-network setting therefore does not allow torrent URLs on private addresses (upload the `.torrent` file instead).
 
-These checks are not a network sandbox. Torrent trackers, peers, and webseeds, and DNS changes between validation and use, are outside the guarantee of the URL validator. Apply network-level egress controls to downloaders when that boundary is required. Downloader credentials are sent only to the configured backend endpoint, never to a torrent metadata URL.
+**The URL checks only see the submitted URL; they are not a network boundary for aria2.** aria2 resolves host names again when it downloads and always follows HTTP redirects (it has no option to disable them), so a public URL can redirect aria2 to an internal address and the response would be imported into the submitting user's files. The app stops aria2 from following Metalink documents, which would otherwise start further downloads of unvalidated URLs. Torrent trackers, peers and web seeds can likewise make either downloader contact arbitrary hosts.
+
+If your users are not fully trusted, or the downloaders can reach anything sensitive (router or NAS admin pages, other containers, a cloud metadata service), enforce the boundary on the network:
+
+- Run the downloaders on their own container network that does not include the database or other internal services (the example `docker-compose.yml` does this).
+- Block outbound traffic from the downloaders to loopback, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16` and the IPv6 equivalents (`fc00::/7`, `fe80::/10`) with a host firewall, or route them through an egress proxy that enforces this.
+- Limit the app to trusted groups.
+
+Downloader credentials are sent only to the configured backend endpoint, never to a torrent metadata URL.
 
 ## Migrating from the upstream `nddownloader` app
 

@@ -235,7 +235,7 @@ class DownloaderClientTest {
 		assert(count($client->requests) === 1);
 	}
 
-	public function testAria2HttpSubmissionDisablesRedirectsWithoutTorrentLookup(): void {
+	public function testAria2HttpSubmissionDisablesMetalinkFollowingWithoutTorrentLookup(): void {
 		$reference = str_repeat('a', 32);
 		$gid = substr($reference, 0, 16);
 		$client = new DownloaderClientTestHttpClient([
@@ -249,7 +249,9 @@ class DownloaderClientTest {
 		assert(count($client->requests) === 1);
 		$rpc = json_decode($client->requests[0]['options']['body'], true, 32, JSON_THROW_ON_ERROR);
 		assert($rpc['method'] === 'aria2.addUri');
-		assert(($rpc['params'][2]['max-http-redirections'] ?? null) === '0');
+		assert(($rpc['params'][2]['follow-metalink'] ?? null) === 'false');
+		// aria2 silently ignores unknown options, so no fake redirect "protection" may be sent.
+		assert(!array_key_exists('max-http-redirections', $rpc['params'][2]));
 		assert(!str_contains($client->requests[0]['url'], '/mdxp'));
 	}
 
@@ -392,6 +394,37 @@ class DownloaderClientTest {
 		}
 	}
 
+	public function testTransportErrorsDoNotRevealTheEndpoint(): void {
+		foreach ([RuntimeException::class, \UnexpectedValueException::class] as $exceptionClass) {
+			$transportError = new $exceptionClass('cURL error 7: Failed to connect to aria2.test port 6800 for http://aria2.test:6800/jsonrpc');
+			$client = new DownloaderClientTestHttpClient([['throw' => $transportError]]);
+
+			try {
+				$this->aria2($client)->testConnection();
+				throw new \Exception('Expected a transport failure');
+			} catch (RuntimeException $e) {
+				assert($e->getMessage() === 'Unable to communicate with the configured downloader');
+				assert($e->getPrevious() === $transportError);
+				assert(!str_contains($e->getMessage(), 'aria2.test'));
+			}
+		}
+	}
+
+	public function testDownloaderRequestsAllowLocalEndpointsWithoutGlobalSwitch(): void {
+		$client = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => 'v5.2.4', 'headers' => []],
+			['status' => 200, 'body' => '2.15.1', 'headers' => []],
+			['status' => 200, 'body' => json_encode(['result' => ['version' => '1.37.0']], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		$this->qbittorrent($client, ['secret' => 'api-key'])->testConnection();
+		$this->aria2($client)->testConnection();
+
+		assert(count($client->requests) === 3);
+		foreach ($client->requests as $request) {
+			assert(($request['options']['nextcloud']['allow_local_address'] ?? null) === true);
+		}
+	}
+
 	public function testTorrentInputRejectsControlCharactersAndEscapingPaths(): void {
 		try {
 			TorrentInput::parseMagnet("magnet:?xt=urn:btih:" . str_repeat('a', 40) . "\0");
@@ -492,6 +525,9 @@ final class DownloaderClientTestHttpClient implements IClientService {
 		$response = array_shift($this->responses);
 		if (!is_array($response)) {
 			throw new RuntimeException('No fake HTTP response configured for ' . $method . ' ' . $url);
+		}
+		if (isset($response['throw'])) {
+			throw $response['throw'];
 		}
 		return new DownloaderClientTestHttpResponse($response['status'], $response['body'], $response['headers'] ?? []);
 	}

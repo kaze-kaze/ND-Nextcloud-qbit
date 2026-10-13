@@ -48,6 +48,10 @@ abstract class AbstractDownloaderClient implements DownloaderInterface {
 	 * Redirects are disabled because credentials and torrent payloads must never be
 	 * forwarded to a host other than the configured backend.
 	 *
+	 * The endpoint is chosen by an administrator and usually lives on loopback, a LAN
+	 * or a container network, so local addresses are allowed for these requests only.
+	 * This avoids enabling Nextcloud's global allow_local_remote_servers switch.
+	 *
 	 * @return array{status: int, body: string, headers: array}
 	 */
 	protected function http(string $method, string $url, array $options = []): array {
@@ -57,38 +61,41 @@ abstract class AbstractDownloaderClient implements DownloaderInterface {
 		$options['allow_redirects'] = false;
 		$options['max_redirects'] = 0;
 		$options['http_errors'] = false;
+		$options['nextcloud'] = array_replace($options['nextcloud'] ?? [], ['allow_local_address' => true]);
+		$verb = strtolower($method);
+		if (!in_array($verb, ['get', 'post'], true)) {
+			throw new InvalidArgumentException('Unsupported HTTP method for downloader client');
+		}
 		try {
-			$verb = strtolower($method);
-			if (!in_array($verb, ['get', 'post'], true)) {
-				throw new InvalidArgumentException('Unsupported HTTP method for downloader client');
-			}
 			$client = $this->clientService->newClient();
-			if (!method_exists($client, $verb)) {
-				throw new RuntimeException('Nextcloud HTTP client does not support ' . strtoupper($verb));
-			}
+		} catch (Throwable $e) {
+			throw new RuntimeException('Unable to communicate with the configured downloader', 0, $e);
+		}
+		if (!method_exists($client, $verb)) {
+			throw new RuntimeException('Nextcloud HTTP client does not support ' . strtoupper($verb));
+		}
+		try {
 			$response = $client->{$verb}($url, $options);
 			$status = (int)$response->getStatusCode();
 			$bodyValue = $response->getBody();
 			$body = is_resource($bodyValue) ? (string)stream_get_contents($bodyValue) : (string)$bodyValue;
-			if (strlen($body) > 5242880) {
-				throw new RuntimeException('Downloader response exceeded the 5 MiB limit');
-			}
 			$headers = [];
 			foreach (['Set-Cookie', 'Content-Type'] as $header) {
 				if (method_exists($response, 'getHeader')) {
 					$headers[strtolower($header)] = $response->getHeader($header);
 				}
 			}
-			if ($status >= 300 && $status < 400) {
-				throw new RuntimeException('Downloader returned an HTTP redirect; redirects are disabled');
-			}
-			return ['status' => $status, 'body' => $body, 'headers' => $headers];
 		} catch (Throwable $e) {
-			if ($e instanceof RuntimeException || $e instanceof InvalidArgumentException) {
-				throw $e;
-			}
-			throw new RuntimeException('Unable to communicate with the configured downloader: ' . $e->getMessage(), 0, $e);
+			// The transport message names the internal endpoint; it stays on the previous exception only.
+			throw new RuntimeException('Unable to communicate with the configured downloader', 0, $e);
 		}
+		if (strlen($body) > 5242880) {
+			throw new RuntimeException('Downloader response exceeded the 5 MiB limit');
+		}
+		if ($status >= 300 && $status < 400) {
+			throw new RuntimeException('Downloader returned an HTTP redirect; redirects are disabled');
+		}
+		return ['status' => $status, 'body' => $body, 'headers' => $headers];
 	}
 
 	protected function expectSuccess(array $response, string $operation): void {

@@ -152,8 +152,10 @@ foreach ($publicSettings['downloaders'] as $backend) {
 checkSmoke(!str_contains($publicSettingsJson, $ariaSecret) && !str_contains($publicSettingsJson, $qbtPassword),
 	'Non-admin settings expose downloader credentials');
 
+// The fixture lives on the stack's private network; allow it for this test request only.
 $response = \OC::$server->get(IClientService::class)->newClient()->get(FIXTURE_URL, [
 	'timeout' => 15, 'connect_timeout' => 5, 'allow_redirects' => false,
+	'nextcloud' => ['allow_local_address' => true],
 ]);
 checkSmoke($response->getStatusCode() === 200, 'Nextcloud robots.txt fixture did not return HTTP 200');
 $body = $response->getBody();

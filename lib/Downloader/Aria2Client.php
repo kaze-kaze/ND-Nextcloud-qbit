@@ -30,8 +30,10 @@ final class Aria2Client extends AbstractDownloaderClient {
 		}
 
 		if ($kind === 'url') {
-			// Direct URLs must not redirect into private or otherwise unvalidated networks.
-			$options['max-http-redirections'] = '0';
+			// aria2 has no option to stop HTTP redirects; egress filtering on the aria2 host is
+			// the only reliable boundary. Metalink documents would start further downloads of
+			// URLs that were never validated, so they are not followed.
+			$options['follow-metalink'] = 'false';
 			$url = $input['url'] ?? null;
 			if (!is_string($url) || $url === '') {
 				throw new InvalidArgumentException('A URL is required');
