@@ -318,8 +318,10 @@
     };
 
     const filesUrlForFolder = (folder) => {
-        const path = String(folder || '').split('/').filter(Boolean).map(encodeURIComponent).join('/');
-        return '/apps/files/?dir=/' + path;
+        const path = '/' + String(folder || '').split('/').filter(Boolean).join('/');
+        // generateUrl honours sub-directory installs and setups without pretty URLs.
+        const base = window.OC && typeof window.OC.generateUrl === 'function' ? window.OC.generateUrl('/apps/files/') : '/apps/files/';
+        return base + '?dir=' + encodeURIComponent(path);
     };
 
     const renderTasks = () => {

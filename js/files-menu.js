@@ -126,6 +126,13 @@
         window.setTimeout(() => toast.remove(), 4000);
     }
 
+    function filesUrlForFolder(folder) {
+        const path = '/' + String(folder || '').split('/').filter(Boolean).join('/');
+        // generateUrl honours sub-directory installs and setups without pretty URLs.
+        const base = window.OC && typeof window.OC.generateUrl === 'function' ? window.OC.generateUrl('/apps/files/') : '/apps/files/';
+        return base + '?dir=' + encodeURIComponent(path);
+    }
+
     function refreshNextcloudFileList() {
         try {
             const fileList = window.OCA?.Files?.App?.fileList;
@@ -547,8 +554,7 @@
         if (!removalPending && task.canSync) container.appendChild(makeTaskButton(task.importState === 'failed' ? '↻ Retry import' : '📂 Import to Files', 'sync', String(task.id)));
         if (task.importState === 'imported') {
             const link = document.createElement('a');
-            const path = String(task.targetFolder || '').split('/').filter(Boolean).map(encodeURIComponent).join('/');
-            link.href = '/apps/files/?dir=/' + path;
+            link.href = filesUrlForFolder(task.targetFolder);
             link.target = '_blank';
             link.rel = 'noopener noreferrer';
             link.className = 'nd-downloader-mini-btn nd-downloader-mini-btn-open';
