@@ -217,6 +217,17 @@ final class QbittorrentClient extends AbstractDownloaderClient {
 		return $this->fetchTaskInternal($backendId);
 	}
 
+	public function fetchSaveDir(string $backendId): ?string {
+		$backendId = strtolower($this->id($backendId, '/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iD'));
+		$items = $this->json($this->apiRequest('GET', 'torrents/info?hashes=' . rawurlencode($backendId)), 'qBittorrent task lookup');
+		foreach ($items as $item) {
+			if (is_array($item) && strtolower((string)($item['hash'] ?? '')) === $backendId) {
+				return is_string($item['save_path'] ?? null) ? $item['save_path'] : null;
+			}
+		}
+		return null;
+	}
+
 	public function findSubmission(string $reference): ?array {
 		$tag = 'nd-' . $this->reference($reference);
 		$response = $this->apiRequest('GET', 'torrents/info?tag=' . rawurlencode($tag));

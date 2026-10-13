@@ -22,6 +22,11 @@ interface DownloaderInterface {
 
 	public function fetchTask(string $backendId): ?array;
 
+	/**
+	 * Returns only the save directory of a task (null when it does not exist), without file details.
+	 */
+	public function fetchSaveDir(string $backendId): ?string;
+
 	public function findSubmission(string $reference): ?array;
 
 	public function pause(string $backendId): void;

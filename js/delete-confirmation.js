@@ -102,5 +102,62 @@
         });
     }
 
-    window.NDDownloaderRemovalDialog = { confirm: confirmRemoval };
+    /**
+     * Confirms dropping only the local task record. Resolves true when confirmed.
+     */
+    function confirmForget() {
+        if (activeConfirmation) return Promise.resolve(false);
+        activeConfirmation = true;
+
+        const dialog = document.createElement('dialog');
+        dialog.className = 'nd-downloader-delete-dialog';
+        dialog.setAttribute('aria-labelledby', 'nd-downloader-forget-title');
+        dialog.setAttribute('aria-describedby', 'nd-downloader-forget-description');
+
+        const title = appendTextElement(dialog, 'h2', 'nd-downloader-delete-title', 'Forget download task');
+        title.id = 'nd-downloader-forget-title';
+        const description = appendTextElement(dialog, 'p', 'nd-downloader-delete-description',
+            'This removes the task from your list. If the downloader can still be reached, its task is stopped and removed as well. Staged source files and files already imported into Nextcloud are kept.');
+        description.id = 'nd-downloader-forget-description';
+
+        const actions = document.createElement('div');
+        actions.className = 'nd-downloader-delete-actions';
+        const cancelButton = document.createElement('button');
+        cancelButton.type = 'button';
+        cancelButton.className = 'button';
+        cancelButton.textContent = translate('Cancel');
+        actions.appendChild(cancelButton);
+        const confirmButton = document.createElement('button');
+        confirmButton.type = 'button';
+        confirmButton.className = 'button primary';
+        confirmButton.textContent = translate('Forget task');
+        actions.appendChild(confirmButton);
+        dialog.appendChild(actions);
+        document.body.appendChild(dialog);
+
+        return new Promise((resolve) => {
+            cancelButton.addEventListener('click', () => dialog.close('cancel'));
+            confirmButton.addEventListener('click', () => dialog.close('confirm'));
+            dialog.addEventListener('cancel', (event) => {
+                event.preventDefault();
+                dialog.close('cancel');
+            });
+            dialog.addEventListener('close', () => {
+                activeConfirmation = false;
+                const confirmed = dialog.returnValue === 'confirm';
+                dialog.remove();
+                resolve(confirmed);
+            }, { once: true });
+            try {
+                dialog.showModal();
+                cancelButton.focus();
+            } catch (_) {
+                activeConfirmation = false;
+                dialog.remove();
+                resolve(false);
+            }
+        });
+    }
+
+    window.NDDownloaderRemovalDialog = { confirm: confirmRemoval, confirmForget: confirmForget };
 })();

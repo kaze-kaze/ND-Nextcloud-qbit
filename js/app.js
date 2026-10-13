@@ -400,10 +400,13 @@
 
             const removalPending = isTaskDeletePending(task);
             let statusNote = '';
-            if (removalPending) statusNote = 'Removal requested. Waiting for the downloader to confirm.';
+            if (removalPending) {
+                statusNote = 'Removal requested. Waiting for the downloader to confirm.';
+                if (task.importError) statusNote += ' Last attempt failed: ' + task.importError + ' Use Forget to drop the record; staged source files are kept.';
+            }
             else if (task.status === 'missing') statusNote = 'This task is no longer present in the downloader. Its task record can be removed; downloaded files are kept.';
             else if (task.status === 'legacy') statusNote = 'Legacy task from the previous downloader. It cannot be controlled here; removing it will keep downloaded files.';
-            else if (task.status === 'offline') statusNote = 'The downloader is unavailable. Task controls may return when the connection is restored.';
+            else if (task.status === 'offline') statusNote = 'The downloader is unavailable. Task controls may return when the connection is restored. If the downloader was disabled or reconfigured, use Forget to drop this record.';
             if (statusNote) {
                 const note = document.createElement('div');
                 note.className = 'task-status-note';
@@ -428,6 +431,7 @@
                 openLink.textContent = 'Open in Files ↗';
                 actions.appendChild(openLink);
             }
+            if (task.canForget) actions.appendChild(makeButton('Forget', 'task-btn', () => window.ndDownloaderApp.forgetTask(task.id)));
             actions.appendChild(makeButton(removalPending ? 'Removal pending…' : 'Remove', 'task-btn danger', () => window.ndDownloaderApp.deleteTask(task.id), removalPending));
             details.appendChild(actions);
             card.appendChild(details);
@@ -587,6 +591,43 @@
                 renderTasks();
             }
         },
+        forgetTask: async (taskId) => {
+            const taskKey = String(taskId);
+            if (deleteRequestsInFlight.has(taskKey)) return;
+            const removalDialog = window.NDDownloaderRemovalDialog;
+            if (!removalDialog || typeof removalDialog.confirmForget !== 'function') {
+                showNotification('Confirmation is unavailable. Reload the page before forgetting this task.', 'error');
+                return;
+            }
+            let confirmed;
+            try {
+                confirmed = await removalDialog.confirmForget();
+            } catch (_) {
+                showNotification('Confirmation failed. No request was sent.', 'error');
+                return;
+            }
+            if (!confirmed || deleteRequestsInFlight.has(taskKey)) return;
+            deleteRequestsInFlight.add(taskKey);
+            try {
+                const data = await fetchJson(getApiUrl('/api/tasks/' + encodeURIComponent(taskKey) + '/forget'), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}'
+                });
+                if (!data.success) throw new Error(data.error || 'Could not forget task');
+                pendingDeleteTaskIds.delete(taskKey);
+                importStates.delete(taskKey);
+                allTasks = allTasks.filter((task) => String(task.id) !== taskKey);
+                renderTasks();
+                updateCounts();
+                showNotification('Task removed from the list. Staged source files and imported files were kept.', 'success');
+            } catch (error) {
+                showNotification(error.message, 'error');
+                await fetchTasks();
+            } finally {
+                deleteRequestsInFlight.delete(taskKey);
+            }
+        },
         syncTask: async (taskId) => {
             const data = await performTaskAction(taskId, 'sync');
             if (data && data.queued) showNotification('Import queued. Waiting for Nextcloud Files import to finish.', 'info');
@@ -640,10 +681,11 @@
         const original = submit.textContent;
         submit.textContent = 'Adding download…';
         try {
+            const form = new FormData();
+            Object.entries(payload).forEach(([key, value]) => form.append(key, String(value)));
             const data = await fetchJson(getApiUrl('/api/tasks'), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+                body: form
             });
             if (!data.success) throw new Error(data.error || 'Failed to add download');
             closeModal('modal-add-task');

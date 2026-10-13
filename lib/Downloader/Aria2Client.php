@@ -122,6 +122,19 @@ final class Aria2Client extends AbstractDownloaderClient {
 		return $this->fetchTask($this->gidForReference($this->reference($reference)));
 	}
 
+	public function fetchSaveDir(string $backendId): ?string {
+		$backendId = $this->id($backendId, '/^[a-f0-9]{16}$/iD');
+		try {
+			$status = $this->rpc('aria2.tellStatus', [$backendId, ['gid', 'dir']]);
+		} catch (Aria2RpcException $e) {
+			if ($this->isMissingGidError($e)) {
+				return null;
+			}
+			throw $e;
+		}
+		return is_array($status) && is_string($status['dir'] ?? null) ? $status['dir'] : null;
+	}
+
 	public function pause(string $backendId): void {
 		$backendId = $this->id($backendId, '/^[a-f0-9]{16}$/iD');
 		$result = $this->rpc('aria2.pause', [$backendId]);
@@ -141,7 +154,7 @@ final class Aria2Client extends AbstractDownloaderClient {
 	public function remove(string $backendId): void {
 		$backendId = $this->id($backendId, '/^[a-f0-9]{16}$/iD');
 		try {
-			$status = $this->rpc('aria2.tellStatus', [$backendId, ['gid', 'status']]);
+			$status = $this->rpc('aria2.tellStatus', [$backendId, ['gid', 'status', 'followedBy']]);
 		} catch (Aria2RpcException $e) {
 			if ($this->isMissingGidError($e)) {
 				return;
@@ -151,22 +164,39 @@ final class Aria2Client extends AbstractDownloaderClient {
 		if (!is_array($status) || !is_string($status['status'] ?? null)) {
 			throw new RuntimeException('aria2.tellStatus returned an unexpected task state');
 		}
+		$children = array_values(array_filter(
+			array_map('strval', is_array($status['followedBy'] ?? null) ? $status['followedBy'] : []),
+			static fn (string $gid): bool => preg_match('/^[a-f0-9]{16}$/iD', $gid) === 1
+		));
 
 		$taskState = $status['status'];
 		if (in_array($taskState, ['active', 'waiting', 'paused'], true)) {
 			try {
-				$this->rpc('aria2.remove', [$backendId]);
+				// forceRemove skips slow tracker announcements so the result can be purged right away;
+				// with --force-save an unpurged "removed" download would be restored after a restart.
+				$this->rpc('aria2.forceRemove', [$backendId]);
 			} catch (Aria2RpcException $e) {
 				if ($this->isMissingGidError($e)) {
 					return;
 				}
 				throw $e;
 			}
-			return;
+			$taskState = $this->waitUntilStopped($backendId);
+			if ($taskState === null || !in_array($taskState, ['complete', 'error', 'removed'], true)) {
+				// Gone already, or still stopping: the caller sees the task and retries the purge.
+				return;
+			}
 		}
 
 		if (!in_array($taskState, ['complete', 'error', 'removed'], true)) {
 			throw new RuntimeException('aria2 task has an unsupported state for removal');
+		}
+		// Keep the result while a download it started (a magnet's payload) still exists: purging it
+		// would drop the only link to that download. The caller removes the child and retries.
+		foreach ($children as $child) {
+			if ($this->fetchSaveDir($child) !== null) {
+				return;
+			}
 		}
 
 		try {
@@ -178,6 +208,26 @@ final class Aria2Client extends AbstractDownloaderClient {
 		}
 	}
 
+	/** Polls briefly until a removed download has stopped; returns its state, or null when it is gone. */
+	private function waitUntilStopped(string $backendId): ?string {
+		for ($attempt = 0; $attempt < 10; $attempt++) {
+			try {
+				$status = $this->rpc('aria2.tellStatus', [$backendId, ['gid', 'status']]);
+			} catch (Aria2RpcException $e) {
+				if ($this->isMissingGidError($e)) {
+					return null;
+				}
+				throw $e;
+			}
+			$state = is_array($status) ? (string)($status['status'] ?? '') : '';
+			if (!in_array($state, ['active', 'waiting', 'paused'], true)) {
+				return $state;
+			}
+			usleep(200000);
+		}
+		return 'active';
+	}
+
 	private function gidForReference(string $reference): string {
 		$hex = strtolower(preg_replace('/[^a-f0-9]/i', '', $reference) ?? '');
 		if (strlen($hex) < 16) {
@@ -186,24 +236,27 @@ final class Aria2Client extends AbstractDownloaderClient {
 		return substr($hex, 0, 16);
 	}
 
+	/**
+	 * Only active, waiting and paused downloads can conflict with a new torrent. Stopped
+	 * results (for example the finished metadata step of a removed magnet task) are history
+	 * and must not block adding the same torrent again.
+	 */
 	private function assertNotDuplicate(string $infoHash): void {
 		$keys = ['gid', 'infoHash'];
 		$active = $this->rpc('aria2.tellActive', [$keys]);
 		$this->throwForDuplicate($active, $infoHash);
 
 		$pageSize = 100;
-		foreach (['aria2.tellWaiting', 'aria2.tellStopped'] as $method) {
-			$offset = 0;
-			do {
-				$page = $this->rpc($method, [$offset, $pageSize, $keys]);
-				if (!is_array($page)) {
-					throw new RuntimeException($method . ' returned an unexpected value');
-				}
-				$this->throwForDuplicate($page, $infoHash);
-				$count = count($page);
-				$offset += $count;
-			} while ($count === $pageSize);
-		}
+		$offset = 0;
+		do {
+			$page = $this->rpc('aria2.tellWaiting', [$offset, $pageSize, $keys]);
+			if (!is_array($page)) {
+				throw new RuntimeException('aria2.tellWaiting returned an unexpected value');
+			}
+			$this->throwForDuplicate($page, $infoHash);
+			$count = count($page);
+			$offset += $count;
+		} while ($count === $pageSize);
 	}
 
 	private function throwForDuplicate(mixed $tasks, string $infoHash): void {
@@ -242,10 +295,35 @@ final class Aria2Client extends AbstractDownloaderClient {
 			'method' => $method,
 			'params' => $rpcParams,
 		], JSON_THROW_ON_ERROR);
-		$response = $this->http('POST', $endpoint, [
+		$options = [
 			'headers' => ['Content-Type' => 'application/json', 'Accept' => 'application/json'],
 			'body' => $body,
-		]);
+		];
+		if ($method === 'aria2.addTorrent' && strlen($body) >= 2 * 1024 * 1024) {
+			$tempPath = $this->tempManager->getTemporaryFile('.json');
+			if ($tempPath === false) {
+				throw new DownloaderRejectedException('Unable to prepare the aria2 torrent request');
+			}
+			$bodyStream = @fopen($tempPath, 'w+b');
+			if ($bodyStream === false) {
+				@unlink($tempPath);
+				throw new DownloaderRejectedException('Unable to prepare the aria2 torrent request');
+			}
+			try {
+				if (fwrite($bodyStream, $body) !== strlen($body) || !rewind($bodyStream)) {
+					throw new DownloaderRejectedException('Unable to prepare the aria2 torrent request');
+				}
+				$options['body'] = $bodyStream;
+				$response = $this->http('POST', $endpoint, $options);
+			} finally {
+				if (is_resource($bodyStream)) {
+					fclose($bodyStream);
+				}
+				@unlink($tempPath);
+			}
+		} else {
+			$response = $this->http('POST', $endpoint, $options);
+		}
 		try {
 			$data = json_decode($response['body'], true, 64, JSON_THROW_ON_ERROR);
 		} catch (\JsonException $e) {

@@ -96,7 +96,7 @@ try {
     }
     $base = '/apps/nddownloader_qbit/api/tasks/' . $foreignId;
     $expectStatus($request('GET', $base, null, $token), 404, 'Cross-user lookup');
-    foreach (['pause', 'resume', 'sync', 'delete'] as $action) {
+    foreach (['pause', 'resume', 'sync', 'delete', 'forget'] as $action) {
         $expectStatus($request('POST', $base . '/' . $action, [], $token), 404, 'Cross-user ' . $action);
     }
     $expectStatus($request('POST', '/apps/nddownloader_qbit/api/settings',

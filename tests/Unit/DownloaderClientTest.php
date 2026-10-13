@@ -303,6 +303,30 @@ class DownloaderClientTest {
 		assert(!str_contains($client->requests[0]['url'], '/mdxp'));
 	}
 
+	public function testLargeAria2TorrentRequestsUseManagedStorageAndCleanUpOnFailure(): void {
+		foreach ([false, true] as $fail) {
+			$http = new DownloaderClientTestHttpClient([$fail
+				? ['throw' => new RuntimeException('Simulated request failure')]
+				: ['status' => 200, 'body' => '{"result":"accepted"}', 'headers' => []]]);
+			$downloader = $this->aria2($http);
+			$rpc = new \ReflectionMethod($downloader, 'rpc');
+			$metadata = str_repeat('a', 2 * 1024 * 1024 + 32);
+			$failed = false;
+			try {
+				$result = $rpc->invoke($downloader, 'aria2.addTorrent', [$metadata]);
+				assert($result === 'accepted');
+			} catch (RuntimeException) {
+				$failed = true;
+			}
+			assert($failed === $fail);
+			assert(count($http->bodyObservations) === 1);
+			$observed = $http->bodyObservations[0];
+			assert(json_decode($observed['payload'], true)['params'][1] === $metadata);
+			assert(!str_starts_with($observed['path'], 'php://'));
+			assert(!file_exists($observed['path']));
+		}
+	}
+
 	public function testAria2PausedSeederRemainsImportableButVerificationBlocksImport(): void {
 		$task = [
 			'gid' => '1234567890abcdef', 'status' => 'paused', 'seeder' => 'true',
@@ -397,12 +421,19 @@ class DownloaderClientTest {
 			$responses[] = ['status' => 200, 'body' => json_encode([
 				'result' => ['gid' => $gid, 'status' => $state],
 			], JSON_THROW_ON_ERROR), 'headers' => []];
-			$removeMethod = in_array($state, ['active', 'waiting', 'paused'], true)
-				? 'aria2.remove'
-				: 'aria2.removeDownloadResult';
-			$responses[] = ['status' => 200, 'body' => json_encode(['result' => $gid], JSON_THROW_ON_ERROR), 'headers' => []];
 			$expectedMethods[] = 'aria2.tellStatus';
-			$expectedMethods[] = $removeMethod;
+			if (in_array($state, ['active', 'waiting', 'paused'], true)) {
+				// Running downloads are force-removed and their result purged in the same call, so
+				// --force-save cannot restore them after a restart.
+				$responses[] = ['status' => 200, 'body' => json_encode(['result' => $gid], JSON_THROW_ON_ERROR), 'headers' => []];
+				$responses[] = ['status' => 200, 'body' => json_encode([
+					'result' => ['gid' => $gid, 'status' => 'removed'],
+				], JSON_THROW_ON_ERROR), 'headers' => []];
+				$expectedMethods[] = 'aria2.forceRemove';
+				$expectedMethods[] = 'aria2.tellStatus';
+			}
+			$responses[] = ['status' => 200, 'body' => json_encode(['result' => 'OK'], JSON_THROW_ON_ERROR), 'headers' => []];
+			$expectedMethods[] = 'aria2.removeDownloadResult';
 		}
 		$client = new DownloaderClientTestHttpClient($responses);
 		$downloader = $this->aria2($client);
@@ -417,6 +448,78 @@ class DownloaderClientTest {
 			$actualMethods[] = $rpc['method'];
 		}
 		assert($actualMethods === $expectedMethods);
+	}
+
+	public function testAria2KeepsAParentResultWhileItsPayloadStillExists(): void {
+		$parent = '1111111111111111';
+		$child = '2222222222222222';
+		$missing = json_encode(['jsonrpc' => '2.0', 'id' => 'x', 'error' => ['code' => 1, 'message' => 'GID#' . $child . ' not found']], JSON_THROW_ON_ERROR);
+		$client = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => json_encode(['result' => ['gid' => $parent, 'status' => 'complete', 'followedBy' => [$child]]], JSON_THROW_ON_ERROR), 'headers' => []],
+			['status' => 200, 'body' => json_encode(['result' => ['gid' => $child, 'dir' => '/downloads/task']], JSON_THROW_ON_ERROR), 'headers' => []],
+			// Second attempt, after the payload was removed: now the parent result is purged.
+			['status' => 200, 'body' => json_encode(['result' => ['gid' => $parent, 'status' => 'complete', 'followedBy' => [$child]]], JSON_THROW_ON_ERROR), 'headers' => []],
+			['status' => 400, 'body' => $missing, 'headers' => []],
+			['status' => 200, 'body' => json_encode(['result' => 'OK'], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		$downloader = $this->aria2($client);
+
+		$downloader->remove($parent);
+		$downloader->remove($parent);
+
+		$methods = array_map(static fn (array $request): string => json_decode($request['options']['body'], true, 32, JSON_THROW_ON_ERROR)['method'], $client->requests);
+		assert($methods === ['aria2.tellStatus', 'aria2.tellStatus', 'aria2.tellStatus', 'aria2.tellStatus', 'aria2.removeDownloadResult']);
+	}
+
+	public function testAria2RemovalHandlesSlowStopsAndVanishingTasks(): void {
+		$gid = '3333333333333333';
+		$active = ['status' => 200, 'body' => json_encode(['result' => ['gid' => $gid, 'status' => 'active']], JSON_THROW_ON_ERROR), 'headers' => []];
+		$forced = ['status' => 200, 'body' => json_encode(['result' => $gid], JSON_THROW_ON_ERROR), 'headers' => []];
+
+		// Still active after the polling window: no purge, the caller retries later.
+		$slow = new DownloaderClientTestHttpClient(array_merge([$active, $forced], array_fill(0, 10, $active)));
+		$this->aria2($slow)->remove($gid);
+		$slowMethods = array_map(static fn (array $request): string => json_decode($request['options']['body'], true, 32, JSON_THROW_ON_ERROR)['method'], $slow->requests);
+		assert(count($slowMethods) === 12 && !in_array('aria2.removeDownloadResult', $slowMethods, true));
+
+		// Gone while polling: nothing left to purge.
+		$gone = new DownloaderClientTestHttpClient([$active, $forced,
+			['status' => 400, 'body' => json_encode(['jsonrpc' => '2.0', 'id' => 'x', 'error' => ['code' => 1, 'message' => 'GID#' . $gid . ' not found']], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		$this->aria2($gone)->remove($gid);
+		assert(count($gone->requests) === 3);
+	}
+
+	public function testTransportErrorsDoNotRevealTheEndpoint(): void {
+		foreach ([RuntimeException::class, \UnexpectedValueException::class] as $exceptionClass) {
+			$transportError = new $exceptionClass('cURL error 7: Failed to connect to aria2.test port 6800 for http://aria2.test:6800/jsonrpc');
+			$client = new DownloaderClientTestHttpClient([['throw' => $transportError]]);
+
+			try {
+				$this->aria2($client)->testConnection();
+				throw new \Exception('Expected a transport failure');
+			} catch (RuntimeException $e) {
+				assert($e->getMessage() === 'Unable to communicate with the configured downloader');
+				assert($e->getPrevious() === $transportError);
+				assert(!str_contains($e->getMessage(), 'aria2.test'));
+			}
+		}
+	}
+
+	public function testSaveDirectoryLookupsSkipFileDetails(): void {
+		$aria = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => json_encode(['result' => ['gid' => '4444444444444444', 'dir' => '/downloads/task']], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		assert($this->aria2($aria)->fetchSaveDir('4444444444444444') === '/downloads/task');
+		$rpc = json_decode($aria->requests[0]['options']['body'], true, 32, JSON_THROW_ON_ERROR);
+		assert($rpc['params'][2] === ['gid', 'dir']);
+
+		$hash = str_repeat('9', 40);
+		$qbit = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => json_encode([['hash' => $hash, 'save_path' => '/downloads/task']], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+		assert($this->qbittorrent($qbit, ['secret' => 'api-key'])->fetchSaveDir($hash) === '/downloads/task');
+		assert(!str_contains($qbit->requests[0]['url'], 'includeFiles'));
 	}
 
 	public function testAria2RemovalPreservesHttp400RpcErrorInsteadOfHttpStatus(): void {
@@ -439,22 +542,6 @@ class DownloaderClientTest {
 		} catch (RuntimeException $e) {
 			assert(str_contains($e->getMessage(), 'Cannot remove download result'));
 			assert(!str_contains($e->getMessage(), 'HTTP status 400'));
-		}
-	}
-
-	public function testTransportErrorsDoNotRevealTheEndpoint(): void {
-		foreach ([RuntimeException::class, \UnexpectedValueException::class] as $exceptionClass) {
-			$transportError = new $exceptionClass('cURL error 7: Failed to connect to aria2.test port 6800 for http://aria2.test:6800/jsonrpc');
-			$client = new DownloaderClientTestHttpClient([['throw' => $transportError]]);
-
-			try {
-				$this->aria2($client)->testConnection();
-				throw new \Exception('Expected a transport failure');
-			} catch (RuntimeException $e) {
-				assert($e->getMessage() === 'Unable to communicate with the configured downloader');
-				assert($e->getPrevious() === $transportError);
-				assert(!str_contains($e->getMessage(), 'aria2.test'));
-			}
 		}
 	}
 
@@ -564,6 +651,23 @@ class DownloaderClientTest {
 		}
 	}
 
+	public function testAria2DuplicateCheckIgnoresStoppedHistory(): void {
+		$hash = str_repeat('e', 40);
+		$reference = str_repeat('b', 32);
+		$gid = substr($reference, 0, 16);
+		$client = new DownloaderClientTestHttpClient([
+			['status' => 200, 'body' => json_encode(['result' => []], JSON_THROW_ON_ERROR), 'headers' => []],
+			['status' => 200, 'body' => json_encode(['result' => []], JSON_THROW_ON_ERROR), 'headers' => []],
+			['status' => 200, 'body' => json_encode(['result' => $gid], JSON_THROW_ON_ERROR), 'headers' => []],
+		]);
+
+		$result = $this->aria2($client)->submit(['kind' => 'magnet', 'magnet' => 'magnet:?xt=urn:btih:' . $hash], '/downloads/user-task', $reference);
+
+		assert($result['backendId'] === $gid);
+		$methods = array_map(static fn (array $request): string => json_decode($request['options']['body'], true, 32, JSON_THROW_ON_ERROR)['method'], $client->requests);
+		assert($methods === ['aria2.tellActive', 'aria2.tellWaiting', 'aria2.addUri']);
+	}
+
 	public function testTorrentInputRejectsControlCharactersAndEscapingPaths(): void {
 		try {
 			TorrentInput::parseMagnet("magnet:?xt=urn:btih:" . str_repeat('a', 40) . "\0");
@@ -650,6 +754,7 @@ final class DownloaderClientTestCrypto implements ICrypto {
 final class DownloaderClientTestHttpClient implements IClientService {
 	public array $requests = [];
 	public array $multipartObservations = [];
+	public array $bodyObservations = [];
 	private array $responses;
 
 	public function __construct(array $responses) {

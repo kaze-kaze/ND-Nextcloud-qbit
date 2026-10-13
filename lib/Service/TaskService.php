@@ -39,9 +39,15 @@ class TaskService {
             $settings = $this->config->getBackend($downloader);
             $max = (int)$this->config->getPolicy('maxActiveTasksPerUser', 5);
             if ($max > 0) {
-                $active = array_filter($this->list($userId), static fn (array $task): bool =>
+                $records = [];
+                foreach ($this->tasks->getUserTasks($userId) as $existing) {
+                    $records[$existing['task_id']] = $existing;
+                }
+                $active = array_filter($this->list($userId), fn (array $task): bool =>
                     $task['status'] !== 'legacy' && !$task['downloadComplete']
-                    && !in_array($task['status'], ['error', 'missing'], true));
+                    && !in_array($task['status'], ['error', 'missing'], true)
+                    // Tasks of a disabled or reconfigured downloader cannot progress; never let them lock a user out.
+                    && !(isset($records[$task['id']]) && $this->isDetached($records[$task['id']])));
                 if (count($active) >= $max) {
                     throw new TaskException('Active download limit reached (' . $max . ')', 429);
                 }
@@ -206,7 +212,11 @@ class TaskService {
                 return true;
             }
             // Preserve a file manifest before removing the remote record.
-            $data = $this->refresh($record);
+            try {
+                $data = $this->refresh($record);
+            } catch (\Throwable $e) {
+                throw new TaskException('The downloader is unavailable or no longer manages this task. Use "Forget" to remove it from the list; staged source files are kept.');
+            }
             if (!$record['backend_id'] && time() - (int)$record['created_at'] < 180) {
                 throw new TaskException('Submission is still being reconciled; try again shortly');
             }
@@ -226,6 +236,77 @@ class TaskService {
             }
             return $this->tasks->getTask($id) === null;
         });
+    }
+
+    /**
+     * Drops the task record when Remove cannot complete: the downloader cannot be used for the task,
+     * or a removal is stuck. If the downloader can still be reached, its task is stopped and removed
+     * too, so no ownerless download keeps running; staged source files are always kept.
+     */
+    public function forget(string $userId, string $id): void {
+        $this->locked('task:' . $id, function () use ($userId, $id): void {
+            $record = $this->owned($userId, $id);
+            if ($record['downloader'] !== 'legacy') {
+                if (!$record['delete_pending']) {
+                    // Same check as Remove: a task the downloader still reports must be removed normally.
+                    try {
+                        $data = $this->refresh($record);
+                    } catch (\Throwable) {
+                        $data = null;
+                    }
+                    if ($data !== null) {
+                        throw new TaskException('This task is still managed by the downloader; use Remove instead');
+                    }
+                }
+                $this->stopDownloaderTasks($record);
+            }
+            $this->storage->deleteImportLeftovers($record);
+            $this->tasks->deleteTask($id);
+        });
+    }
+
+    /**
+     * Downloader cleanup for Forget; never deletes files. Unreachable or moved tasks are left alone,
+     * but a task that is still stopping blocks Forget so it cannot be left running without an owner.
+     */
+    private function stopDownloaderTasks(array $record): void {
+        try {
+            $client = $this->clientFor($record);
+        } catch (\Throwable) {
+            return; // Disabled or reconfigured downloader: it cannot be reached from here.
+        }
+        $removalAttempted = false;
+        try {
+            $stopped = $this->removeDownloaderTasks($record, $client, $removalAttempted);
+        } catch (TaskException) {
+            return; // The task was moved elsewhere in the downloader; leave it alone.
+        } catch (\Throwable) {
+            if ($removalAttempted) {
+                throw new TaskException('Unable to confirm downloader task removal; try Forget again shortly');
+            }
+            // Listing failed (for example an oversized or malformed file list): stop the bound task only
+            // if a lightweight lookup confirms it is still this record's task in its assigned directory.
+            if (!$record['backend_id']) {
+                return;
+            }
+            try {
+                $saveDir = $client->fetchSaveDir((string)$record['backend_id']);
+            } catch (\Throwable) {
+                return; // Unreachable before any removal attempt: keep the offline rescue path.
+            }
+            if ($saveDir === null || rtrim($saveDir, '/') !== rtrim((string)$record['source_dir'], '/')) {
+                return;
+            }
+            try {
+                $client->remove((string)$record['backend_id']);
+                $stopped = $client->fetchSaveDir((string)$record['backend_id']) === null;
+            } catch (\Throwable) {
+                throw new TaskException('Unable to confirm downloader task removal; try Forget again shortly');
+            }
+        }
+        if (!$stopped) {
+            throw new TaskException('The downloader is still stopping this task; try Forget again in a moment');
+        }
     }
 
     public function poll(): void {
@@ -285,20 +366,10 @@ class TaskService {
     }
 
     private function finishRemoval(array $record): void {
-        $client = $this->clientFor($record);
-        if ($record['backend_id']) {
-            $current = $client->fetchTask($record['backend_id']);
-            if ($current !== null) {
-                if (!$this->usesAssignedDirectory($record, $current)) {
-                    throw new TaskException('Downloader task no longer uses its assigned directory');
-                }
-                $client->remove($record['backend_id']);
-                if ($client->fetchTask($record['backend_id']) !== null) {
-                    $this->tasks->updateTask($record['task_id'], ['next_attempt' => time() + 30]);
-                    $this->jobs->add(ImportTaskJob::class, ['taskId' => $record['task_id']]);
-                    return;
-                }
-            }
+        if (!$this->removeDownloaderTasks($record, $this->clientFor($record))) {
+            $this->tasks->updateTask($record['task_id'], ['next_attempt' => time() + 30]);
+            $this->jobs->add(ImportTaskJob::class, ['taskId' => $record['task_id']]);
+            return;
         }
         if ($record['delete_files']) {
             $files = json_decode($record['source_manifest'] ?? '[]', true, 512, JSON_THROW_ON_ERROR);
@@ -311,9 +382,53 @@ class TaskService {
         $this->tasks->deleteTask($record['task_id']);
     }
 
+    /**
+     * Removes the bound downloader task and the original submission when it differs: the aria2
+     * metadata step of a magnet, or a submission that a restarted downloader re-created. Returns
+     * false while the downloader still reports one of them.
+     */
+    private function removeDownloaderTasks(array $record, DownloaderInterface $client, bool &$removalAttempted = false): bool {
+        $queue = $record['backend_id'] ? [(string)$record['backend_id']] : [];
+        $submission = $record['submission_ref'] ? $client->findSubmission((string)$record['submission_ref']) : null;
+        if ($submission !== null && $this->usesAssignedDirectory($record, $submission)) {
+            $queue[] = (string)$submission['backendId'];
+        }
+        $seen = [];
+        $removed = true;
+        while ($queue !== [] && count($seen) < 32) {
+            $id = (string)array_shift($queue);
+            if ($id === '' || isset($seen[$id])) {
+                continue;
+            }
+            $seen[$id] = true;
+            $current = $client->fetchTask($id);
+            if ($current === null) {
+                continue;
+            }
+            if (!$this->usesAssignedDirectory($record, $current)) {
+                throw new TaskException('Downloader task no longer uses its assigned directory');
+            }
+            // Downloads this one started (an aria2 magnet's payload, possibly just created) go too.
+            foreach ($current['followedBy'] ?? [] as $child) {
+                $queue[] = (string)$child;
+            }
+            $removalAttempted = true;
+            $client->remove($id);
+            if ($client->fetchTask($id) !== null) {
+                $removed = false;
+            }
+        }
+        return $removed;
+    }
+
     private function refresh(array &$record): ?array {
         $client = $this->clientFor($record);
-        $data = $record['backend_id'] ? $client->fetchTask($record['backend_id']) : $client->findSubmission($record['submission_ref']);
+        $data = $record['backend_id'] ? $client->fetchTask($record['backend_id']) : null;
+        if (!$data && $record['submission_ref']) {
+            // Unconfirmed submissions, and tasks a restarted downloader re-created under the submission
+            // reference (aria2 restarts a magnet's metadata step), are found through the reference.
+            $data = $client->findSubmission($record['submission_ref']);
+        }
         if (!$data) {
             $status = $record['backend_id'] ? 'missing' : (time() - (int)$record['created_at'] < 180 ? 'submitting' : 'error');
             $this->tasks->updateTask($record['task_id'], ['task_status' => $status]);
@@ -374,6 +489,19 @@ class TaskService {
             && rtrim($task['saveDir'], '/') === rtrim($record['source_dir'], '/');
     }
 
+    /** True when the task's downloader is disabled, unconfigured or was reconfigured to another instance. */
+    private function isDetached(array $record): bool {
+        if ($record['downloader'] === 'legacy') {
+            return false;
+        }
+        try {
+            $settings = $this->config->getBackend($record['downloader']);
+        } catch (\Throwable) {
+            return true;
+        }
+        return !$settings['enabled'] || !$settings['configured'] || $settings['instanceId'] !== $record['backend_instance'];
+    }
+
     private function clientFor(array $record): DownloaderInterface {
         if ($record['downloader'] === 'legacy') {
             throw new TaskException('Legacy ND tasks must be managed in the original download service');
@@ -429,6 +557,9 @@ class TaskService {
             'canResume' => !$busy && $data !== null && $available && (bool)($data['canResume'] ?? false),
             'canSync' => !$busy && $data !== null && $available && $complete && !$record['synced'],
             'deletePending' => (bool)$record['delete_pending'],
+            // Offered when Remove cannot complete: the downloader is unavailable, or a removal attempt failed.
+            'canForget' => $record['downloader'] !== 'legacy' && (!$available
+                || ((bool)$record['delete_pending'] && ($record['import_error'] ?? '') !== '')),
         ];
     }
 

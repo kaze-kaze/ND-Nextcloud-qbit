@@ -113,6 +113,15 @@ class ApiController extends Controller {
 
     #[NoAdminRequired]
     #[UserRateLimit(limit: 30, period: 60)]
+    public function forgetTask(string $taskId): DataResponse {
+        return $this->respond(function () use ($taskId): array {
+            $this->tasks->forget($this->userId(), $taskId);
+            return ['removed' => true, 'pending' => false];
+        });
+    }
+
+    #[NoAdminRequired]
+    #[UserRateLimit(limit: 30, period: 60)]
     public function syncTask(string $taskId): DataResponse {
         return $this->respond(fn (): array => [
             'queued' => true, 'task' => $this->tasks->queueImport($this->userId(), $taskId),

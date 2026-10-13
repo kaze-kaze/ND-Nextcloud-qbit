@@ -20,6 +20,7 @@
     const renderedTaskIds = new Set();
     const pendingDeleteTaskIds = new Set();
     const deleteRequestsInFlight = new Set();
+    const forgetRequestsInFlight = new Set();
 
     function getCurrentFolder() {
         try {
@@ -468,10 +469,11 @@
         button.disabled = true;
         button.textContent = 'Adding task…';
         try {
+            const form = new FormData();
+            Object.entries(payload).forEach(([key, value]) => form.append(key, String(value)));
             const data = await requestJson(getApiUrl('/api/tasks'), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+                body: form
             });
             if (!data.success) throw new Error(data.error || 'Failed to add download');
             activeTaskId = data.task?.id == null ? null : String(data.task.id);
@@ -498,7 +500,8 @@
 
     function taskStatusMessage(task) {
         if (task.deletePending || pendingDeleteTaskIds.has(String(task.id))) {
-            return 'Removal requested. Waiting for the downloader to confirm.';
+            return 'Removal requested. Waiting for the downloader to confirm.'
+                + (task.importError ? ' Last attempt failed: ' + task.importError + ' Use Forget to drop the record; staged source files are kept.' : '');
         }
         if (task.status === 'missing') {
             return 'This task is no longer present in the downloader. You can remove its record; downloaded files are kept.';
@@ -507,7 +510,7 @@
             return 'Legacy task from the previous downloader. It cannot be controlled here; removing it will keep downloaded files.';
         }
         if (task.status === 'offline') {
-            return 'The downloader is unavailable. Task controls may return when the connection is restored.';
+            return 'The downloader is unavailable. Task controls may return when the connection is restored. If the downloader was disabled or reconfigured, use Forget to drop this record.';
         }
         if (task.status === 'error' && task.error) return task.error;
         return '';
@@ -552,6 +555,7 @@
             link.textContent = 'Open in Files ↗';
             container.appendChild(link);
         }
+        if (task.canForget) container.appendChild(makeTaskButton('Forget', 'forget', String(task.id)));
         const removeButton = makeTaskButton(removalPending ? 'Removal pending…' : '✕ Remove', 'delete', String(task.id), 'nd-downloader-mini-btn-danger');
         removeButton.disabled = removalPending;
         container.appendChild(removeButton);
@@ -683,6 +687,24 @@
             if (!currentTask || pendingDeleteTaskIds.has(taskId) || currentTask.dataset.deletePending === 'true') return;
             deleteFiles = confirmation.deleteFiles;
         }
+        if (action === 'forget') {
+            if (forgetRequestsInFlight.has(taskId)) return;
+            const removalDialog = window.NDDownloaderRemovalDialog;
+            if (!removalDialog || typeof removalDialog.confirmForget !== 'function') {
+                showToast('Confirmation is unavailable. Reload the page before forgetting this task.', 'error');
+                return;
+            }
+            let confirmed;
+            try {
+                confirmed = await removalDialog.confirmForget();
+            } catch (error) {
+                showToast('Confirmation failed. No request was sent.', 'error');
+                return;
+            }
+            // A poll re-render can re-enable the button while the first request is still running.
+            if (!confirmed || forgetRequestsInFlight.has(taskId)) return;
+            forgetRequestsInFlight.add(taskId);
+        }
         if (action === 'delete') {
             pendingDeleteTaskIds.add(taskId);
             deleteRequestsInFlight.add(taskId);
@@ -701,6 +723,14 @@
             if (!data.success) throw new Error(data.error || 'Task action failed');
             if (action === 'delete') deleteRequestsInFlight.delete(taskId);
             if (action === 'sync' && data.queued) showToast('Import queued. Waiting for Nextcloud Files import to finish.', 'info');
+            if (action === 'forget') {
+                pendingDeleteTaskIds.delete(taskId);
+                deleteRequestsInFlight.delete(taskId);
+                const card = document.getElementById('nd-downloader-task-' + taskId);
+                if (card) card.remove();
+                renderedTaskIds.delete(taskId);
+                showToast('Task removed from the list. Staged source files and imported files were kept.', 'success');
+            }
             if (action === 'delete') {
                 if (data.removed === true) {
                     pendingDeleteTaskIds.delete(taskId);
@@ -722,7 +752,10 @@
             if (action === 'delete') deleteRequestsInFlight.delete(taskId);
             showToast('Task action failed: ' + error.message, 'error');
             await pollTasks();
-        }).finally(() => { button.disabled = false; });
+        }).finally(() => {
+            button.disabled = false;
+            if (action === 'forget') forgetRequestsInFlight.delete(taskId);
+        });
     }
 
     async function checkAndDisplayTasks() {

@@ -1,5 +1,8 @@
 .nd-downloader-delete-dialog {
     box-sizing: border-box;
+    /* Nextcloud's global reset removes the auto margins that centre a native modal dialog. */
+    inset: 0;
+    margin: auto;
     width: min(90vw, 480px);
     max-height: calc(100vh - 2rem);
     max-height: calc(100dvh - 2rem);
