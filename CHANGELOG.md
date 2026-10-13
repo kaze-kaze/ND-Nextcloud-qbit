@@ -5,6 +5,42 @@ All notable changes to **ND Downloader** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - 2026-10-12
+
+### Fixed
+- Store remote torrent responses, qBittorrent multipart uploads, downloader response bodies, and large aria2 torrent JSON requests in Nextcloud-managed temporary files and remove them after each request.
+- Submit browser torrent data as a regular multipart form field to avoid large JSON request-body buffering by PHP.
+
+## [2.1.0] - 2026-10-12
+
+### Changed
+- New app ID `nddownloader_qbit` (namespace `OCA\NdDownloaderQbit`, table `ndqbit_tasks`, staging subdirectory `nddownloader_qbit/`). Updates of the upstream `nddownloader` App Store app can no longer replace this fork. Settings and tasks of the old ID are not migrated; see the README.
+- Downloader endpoints on loopback, LAN or container networks work without Nextcloud's global `allow_local_remote_servers`; local addresses are allowed only for requests to the configured endpoint.
+- The Downloads page polls one endpoint every 5 seconds instead of two every 3 seconds, and pauses while the tab is hidden.
+
+### Fixed
+- Forget retains its task record when downloader removal is rejected, still pending, or cannot be confirmed after a removal attempt.
+- Transport exceptions, including RuntimeException subclasses, no longer expose downloader endpoints in task errors.
+- Source cleanup reports inaccessible paths as failures instead of treating them as missing files.
+- Security: removed the ineffective `max-http-redirections` aria2 option (aria2 has no such option and silently ignored it) and stopped aria2 from following Metalink documents for direct URLs. The README no longer claims that aria2 redirects are disabled and documents the egress filtering that is required instead.
+- qBittorrent magnets that are still fetching metadata no longer make every qBittorrent task appear offline, and can be removed.
+- Tasks whose removal failed, or whose downloader is unavailable, disabled or reconfigured, can be dropped with **Forget**; a reachable downloader also stops and removes the task (disabled or reconfigured downloaders and tasks moved to another directory are left alone), and staged files are kept. Detached tasks no longer count towards the active-task limit.
+- aria2 removals purge the download result immediately (and also remove a magnet's metadata step or a submission re-created after a restart), so `--force-save` can no longer restore removed downloads. Magnets that aria2 restarts after a restart are re-bound to their new task.
+- Source-file cleanup treats files and task directories that were never written as already deleted instead of failing forever.
+- Downloads rejected by the downloader (authentication failures, qBittorrent refusing a torrent) are reported immediately instead of being shown as accepted.
+- Interrupted imports delete their partially written temporary file; removing or forgetting a task deletes unfinished temporary files.
+- Automatic import retries pause after ten attempts until **Retry import** is used; an unreachable downloader no longer consumes retries or exposes connection details (including the internal endpoint) to users.
+- Removing with **Also delete the source files** no longer reports success when the task directory is unreachable although the downloader reported completed data.
+- Custom file names must be valid UTF-8.
+- File identity checks ignore ctime, so permission fixes (chmod/chown) after planning no longer break an import.
+- `.torrent` files with BEP 47 padding files (common for libtorrent-created and hybrid torrents), legacy-encoded names with a `name.utf-8` copy, or numeric v2 directory names are accepted; padding entries reported by aria2 are skipped during import. Torrents with unsorted dictionary keys are accepted for qBittorrent and refused for aria2, which would compute a different info hash.
+- aria2 magnets can be added again after the previous task was removed.
+- "Open in Files" links work for sub-directory installations and setups without pretty URLs.
+- Adding a download waits up to 60 seconds, so slow remote torrent fetches are not reported as failures and retried twice.
+
+### Deployment example
+- Downloaders run on their own network, separate from the database; a `cron` container runs background imports; aria2 keeps completed results across restarts (`--force-save=true`).
+
 ## [2.0.1] - 2026-10-11
 
 ### Fixed
