@@ -478,10 +478,11 @@
         try {
             const form = new FormData();
             Object.entries(payload).forEach(([key, value]) => form.append(key, String(value)));
+            // The server may fetch a remote torrent URL (up to 20 s) before contacting the downloader.
             const data = await requestJson(getApiUrl('/api/tasks'), {
                 method: 'POST',
                 body: form
-            });
+            }, 60000);
             if (!data.success) throw new Error(data.error || 'Failed to add download');
             activeTaskId = data.task?.id == null ? null : String(data.task.id);
             document.getElementById('nd-downloader-url-input').value = '';

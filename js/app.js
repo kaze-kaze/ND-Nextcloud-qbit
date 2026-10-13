@@ -5,6 +5,8 @@
     'use strict';
 
     const MAX_TORRENT_BYTES = 5 * 1024 * 1024;
+    // Adding a remote torrent URL makes the server fetch it (up to 20 s) before contacting the downloader.
+    const ADD_TASK_TIMEOUT_MS = 60000;
     const ACTIVE_STATUSES = new Set(['submitting', 'metadata', 'downloading', 'queued', 'checking', 'moving']);
     let currentFilter = 'all';
     let allTasks = [];
@@ -688,7 +690,7 @@
             const data = await fetchJson(getApiUrl('/api/tasks'), {
                 method: 'POST',
                 body: form
-            });
+            }, ADD_TASK_TIMEOUT_MS);
             if (!data.success) throw new Error(data.error || 'Failed to add download');
             closeModal('modal-add-task');
             document.getElementById('input-task-url').value = '';
