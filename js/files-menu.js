@@ -7,6 +7,9 @@
 
     const MAX_TORRENT_BYTES = 5 * 1024 * 1024;
     const ACTIVE_STATUSES = new Set(['submitting', 'metadata', 'downloading', 'queued', 'checking', 'moving']);
+    const QBITTORRENT_URL_LABEL = 'Remote torrent URL:';
+    const QBITTORRENT_URL_PLACEHOLDER = 'https://example.com/download?id=...';
+    const QBITTORRENT_URL_HINT = 'Paste the complete HTTP/HTTPS torrent download URL. It does not need a .torrent suffix; signed links can be pasted as-is. Use aria2 for direct file downloads.';
     const ND_SVG_ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v9M8 7l4 4 4-4"/><text x="12" y="20.5" font-family="sans-serif" font-size="8" font-weight="900" text-anchor="middle" fill="currentColor" stroke="none">ND</text><path d="M4 14v5a2 2 0 0 0 2 2h1m10 0h1a2 2 0 0 0 2-2v-5"/></svg>';
     let pollInterval = null;
     let settingsData = null;
@@ -265,6 +268,11 @@
         const kind = document.getElementById('nd-downloader-kind-select')?.value || 'url';
         const hint = document.getElementById('nd-downloader-kind-hint');
         const start = document.getElementById('nd-downloader-start-btn');
+        const urlLabel = document.getElementById('nd-downloader-url-label');
+        const urlInput = document.getElementById('nd-downloader-url-input');
+        const qbittorrentUrl = kind === 'url' && downloader?.id === 'qbittorrent';
+        if (urlLabel) urlLabel.textContent = qbittorrentUrl ? QBITTORRENT_URL_LABEL : 'Download URL (HTTP / HTTPS / FTP):';
+        if (urlInput) urlInput.placeholder = qbittorrentUrl ? QBITTORRENT_URL_PLACEHOLDER : 'https://example.com/file.zip';
         const selectedOptionUnavailable = downloaderSelectedByUser && selectedDownloaderId && !downloader;
         const supported = !!downloader && downloader.enabled && downloader.configured && supportsDownloadKind(downloader, kind);
         if (start) start.disabled = !supported;
@@ -275,7 +283,7 @@
         }
         if (!downloader) hint.textContent = 'No enabled and configured downloader is available.';
         else if (!supported) hint.textContent = 'The selected downloader does not support this download type.';
-        else if (kind === 'url' && downloader.id === 'qbittorrent') hint.textContent = 'qBittorrent receives this as a remote torrent source URL. Direct HTTP/FTP file URLs require aria2. A URL extension alone does not confirm the content is a valid torrent.';
+        else if (kind === 'url' && downloader.id === 'qbittorrent') hint.textContent = QBITTORRENT_URL_HINT;
         else if (kind === 'url') hint.textContent = 'aria2 supports direct HTTP, HTTPS, and FTP downloads.';
         else if (kind === 'magnet') hint.textContent = 'The Magnet link is sent to the selected downloader without automatic fallback.';
         else hint.textContent = 'Choose a .torrent file no larger than 5 MiB. The selected service validates its contents.';
@@ -413,9 +421,6 @@
         document.getElementById('nd-downloader-torrent-group').classList.toggle('hidden', kind !== 'torrent');
         document.getElementById('nd-downloader-filename-group').classList.toggle('hidden', kind === 'magnet');
         if (!downloaderSelectedByUser) updateBackendSelectors();
-        const urlLabel = document.getElementById('nd-downloader-url-label');
-        const backend = findDownloader(document.getElementById('nd-downloader-backend-select')?.value);
-        if (urlLabel) urlLabel.textContent = backend?.id === 'qbittorrent' ? 'Remote torrent URL:' : 'Download URL (HTTP / HTTPS / FTP):';
         updateFormState();
     }
 

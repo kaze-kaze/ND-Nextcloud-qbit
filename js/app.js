@@ -9,6 +9,9 @@
     // Adding a remote torrent URL makes the server fetch it (up to 20 s) before contacting the downloader.
     const ADD_TASK_TIMEOUT_MS = 60000;
     const ACTIVE_STATUSES = new Set(['submitting', 'metadata', 'downloading', 'queued', 'checking', 'moving']);
+    const QBITTORRENT_URL_LABEL = 'Remote torrent URL:';
+    const QBITTORRENT_URL_PLACEHOLDER = 'https://example.com/download?id=...';
+    const QBITTORRENT_URL_HINT = 'Paste the complete HTTP/HTTPS torrent download URL. It does not need a .torrent suffix; signed links can be pasted as-is. Use aria2 for direct file downloads.';
     let currentFilter = 'all';
     let allTasks = [];
     let pollTimer = null;
@@ -245,9 +248,9 @@
             return;
         }
         if (kind === 'url' && downloader?.id === 'qbittorrent') {
-            document.getElementById('input-task-url-label').textContent = 'Remote torrent URL:';
-            document.getElementById('input-task-url').placeholder = 'https://example.com/source';
-            hint.textContent = 'qBittorrent receives this as a remote torrent source URL. Direct HTTP/FTP file URLs require aria2. A URL extension alone does not confirm the content is a valid torrent.';
+            document.getElementById('input-task-url-label').textContent = QBITTORRENT_URL_LABEL;
+            document.getElementById('input-task-url').placeholder = QBITTORRENT_URL_PLACEHOLDER;
+            hint.textContent = QBITTORRENT_URL_HINT;
         } else if (kind === 'url') {
             document.getElementById('input-task-url-label').textContent = 'Download URL (HTTP / HTTPS / FTP):';
             document.getElementById('input-task-url').placeholder = 'https://example.com/file.zip or ftp://...';
