@@ -5,6 +5,13 @@ All notable changes to **ND Downloader** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.2] - 2026-10-29
+
+### Fixed
+- Accept qBittorrent torrent download URLs that redirect to another HTTP(S) endpoint, including signed links without a `.torrent` suffix. Limit redirects, recheck URL policies and Nextcloud host protection on every hop, and discard redirect response bodies before reading the torrent.
+- Clarify remote torrent URL inputs in both download dialogs and report expired links with their HTTP status without exposing signed URLs.
+- Reject JSON and HTML error responses from torrent download endpoints with a clear message instead of passing them to the torrent parser.
+
 ## [2.1.1] - 2026-10-12
 
 ### Fixed
