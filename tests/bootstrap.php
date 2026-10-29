@@ -60,6 +60,12 @@ namespace OCP {
 }
 
 namespace OCP\Security {
+    if (!interface_exists(IRemoteHostValidator::class)) {
+        interface IRemoteHostValidator {
+            public function isValid(string $host): bool;
+        }
+    }
+
     if (!interface_exists(ICrypto::class)) {
         interface ICrypto {
             public function encrypt(string $plainText, string $passphrase = ''): string;
@@ -429,6 +435,18 @@ namespace OCA\NdDownloaderQbit\Tests\Support {
 
         private function write(string $level, mixed $message, array $context): void {
             $this->records[] = ['level' => $level, 'message' => (string)$message, 'context' => $context];
+        }
+    }
+
+    final class TestRemoteHostValidator implements \OCP\Security\IRemoteHostValidator {
+        public array $hosts = [];
+
+        public function __construct(private array $blockedHosts = []) {
+        }
+
+        public function isValid(string $host): bool {
+            $this->hosts[] = $host;
+            return !in_array($host, $this->blockedHosts, true);
         }
     }
 
