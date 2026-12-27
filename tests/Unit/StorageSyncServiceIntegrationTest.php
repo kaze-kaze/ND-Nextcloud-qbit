@@ -875,6 +875,43 @@ class StorageSyncServiceIntegrationTest {
 		});
 	}
 
+	public function testTemporaryFileCreatedRightBeforeAnInterruptionIsReused(): void {
+		$fixture = $this->createFixture(taskId: 'task-orphan-1');
+		try {
+			$this->writeSource($fixture, 'file.bin', 'content');
+			$task = $this->task($fixture, [$this->taskFile($fixture, 'file.bin', 7)], 'file.bin');
+			Folder::$afterNewFile = static function (): void {
+				throw new RuntimeException('Simulated interruption before the file ID is recorded');
+			};
+			assert($fixture['service']->syncCompletedTask($fixture['userId'], $task)['synced'] === false);
+			assert(count($fixture['userRoot']->getChildren()) === 1, 'The interruption leaves a temporary file');
+			assert($fixture['service']->syncCompletedTask($fixture['userId'], $task)['synced'] === true);
+			assert(array_keys($fixture['userRoot']->getChildren()) === ['file.bin'], 'No orphan may remain');
+			assert($this->vfsFile($fixture['userRoot'], 'file.bin')->getContent() === 'content');
+		} finally {
+			Folder::$afterNewFile = null;
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	public function testRetryDoesNotCountItsOwnTemporaryFileAgainstTheQuota(): void {
+		$this->withLocalStorage('task-clone-quota-retry', function (array $fixture): void {
+			$this->writeSource($fixture, 'file.bin', 'content');
+			$task = $this->task($fixture, [$this->taskFile($fixture, 'file.bin', 7)], 'file.bin');
+			$interrupted = false;
+			$fixture['tasks']->onUpdate = static function (string $taskId, array $fields) use (&$interrupted): void {
+				if (!$interrupted && str_contains($fields['import_manifest'] ?? '', '"status":"written"')) {
+					$interrupted = true;
+					Folder::$freeSpace = 0;
+					throw new RuntimeException('Simulated interruption');
+				}
+			};
+			assert($fixture['service']->syncCompletedTask($fixture['userId'], $task)['synced'] === false && $interrupted);
+			$second = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+			assert($second['synced'] === true, $second['message'] ?? 'Retry should succeed');
+		});
+	}
+
 	public function testSourceChangedWhileCopyingIsNotImported(): void {
 		$fixture = $this->createFixture(taskId: 'task-changed-while-copying');
 		try {

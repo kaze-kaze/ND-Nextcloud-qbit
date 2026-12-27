@@ -121,6 +121,8 @@ namespace OCP\Files {
             protected array $children = [];
             /** Nextcloud reports -3 when neither a quota nor a known limit applies. */
             public static int|float $freeSpace = -3;
+            /** Called once after the next file has been created. */
+            public static mixed $afterNewFile = null;
 
             public function getFreeSpace(): int|float {
                 return self::$freeSpace;
@@ -155,6 +157,10 @@ namespace OCP\Files {
                     touch(self::$storage->getLocalFile($file->getInternalPath()));
                 }
                 $this->children[$path] = $file;
+                if (self::$afterNewFile !== null) {
+                    [$callback, self::$afterNewFile] = [self::$afterNewFile, null];
+                    $callback();
+                }
                 return $file;
             }
 

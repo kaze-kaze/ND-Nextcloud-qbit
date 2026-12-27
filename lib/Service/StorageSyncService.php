@@ -667,8 +667,12 @@ class StorageSyncService {
             $name = (string)$entry['tempName'];
             if ($parent->nodeExists($name)) {
                 $candidate = $parent->get($name);
-                if ($candidate instanceof File && $entry['tempId'] !== null
-                    && $this->sameNodeId($candidate, $entry['tempId'])) {
+                // Without a recorded ID, the import was interrupted right after creating this randomly named file.
+                if ($candidate instanceof File && $entry['tempId'] === null) {
+                    $entry['tempId'] = $this->nodeId($candidate);
+                    $this->persistManifest($taskId, $manifest);
+                }
+                if ($candidate instanceof File && $this->sameNodeId($candidate, $entry['tempId'])) {
                     return $candidate;
                 }
                 $entry['tempName'] = '.nddownloader-' . bin2hex(random_bytes(16)) . '.tmp';
@@ -749,8 +753,8 @@ class StorageSyncService {
 
         $size = $expectedStat['size'];
         $free = $parent->getFreeSpace();
-        // Negative values mean that no limit is known.
-        if ($free !== false && $free >= 0 && $free < $size) {
+        // Negative values mean that no limit is known. A retry overwrites what it has already written.
+        if ($free !== false && $free >= 0 && $free + $destination->getSize() < $size) {
             throw new RuntimeException('Not enough space for the storage import');
         }
 
