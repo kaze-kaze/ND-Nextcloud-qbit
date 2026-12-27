@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - An import whose target folder is used by another import now waits for it instead of being shown as failed and using up a retry.
 - Imports running longer than Nextcloud's lock lifetime (one hour by default) renew their locks, so background jobs no longer start the same import a second time.
+- A temporary file left behind when the server was stopped at the wrong moment is reused by the next attempt instead of remaining in the target folder.
 
 ## [2.1.2] - 2026-10-29
 
