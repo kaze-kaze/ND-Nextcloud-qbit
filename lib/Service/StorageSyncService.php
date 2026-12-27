@@ -18,6 +18,7 @@ class StorageSyncService {
     private const DIRECT_COPY_CHUNK = 1 << 30;
 
     private DownloadPathMapper $pathMapper;
+    private \Closure $onProgress;
 
     public function __construct(
         private IRootFolder $rootFolder,
@@ -70,11 +71,11 @@ class StorageSyncService {
      * Imports only the completed, selected files listed by the backend task.
      * Source files remain in the downloader directory for seeding and retries.
      *
-     * @param ?callable $onProgress called before and between the long steps of each file
+     * @param ?callable $onProgress called frequently while the import is running
      */
     public function syncCompletedTask(string $userId, array $task, string $targetSubfolder = '', ?callable $onProgress = null): array {
-        $onProgress ??= static function (): void {
-        };
+        $this->onProgress = $onProgress === null ? static function (): void {
+        } : $onProgress(...);
         $taskId = is_string($task['id'] ?? null) ? $task['id'] : '';
         $manifest = null;
         $activeFileId = null;
@@ -102,8 +103,8 @@ class StorageSyncService {
             $userFolder = $this->rootFolder->getUserFolder($userId);
             foreach (array_keys($manifest['files']) as $fileId) {
                 $activeFileId = $fileId;
-                $onProgress();
-                $this->importOneFile($userFolder, $taskId, $manifest, $fileId, $onProgress);
+                ($this->onProgress)();
+                $this->importOneFile($userFolder, $taskId, $manifest, $fileId);
             }
 
             $destination = $this->manifestDestination($manifest);
@@ -577,7 +578,7 @@ class StorageSyncService {
         }
     }
 
-    private function importOneFile(Folder $userFolder, string $taskId, array &$manifest, string $fileId, callable $onProgress): void {
+    private function importOneFile(Folder $userFolder, string $taskId, array &$manifest, string $fileId): void {
         $entry = &$manifest['files'][$fileId];
         $targetFolder = $manifest['targetFolder'];
         $targetSegments = $entry['targetSegments'];
@@ -624,13 +625,11 @@ class StorageSyncService {
             if ($entry['source']['sha256'] === null) {
                 $entry['source']['sha256'] = $this->hashSource($sourcePath, $entry['source']['stat']);
                 $this->persistManifest($taskId, $manifest);
-                $onProgress();
             }
             $expectedSize = (int)$entry['source']['size'];
             $expectedHash = (string)$entry['source']['sha256'];
             if (!$this->fileHasExpectedContent($tempFile, $expectedSize, $expectedHash)) {
                 $this->writeSourceToVfs($sourcePath, $tempFile, $entry['source']['stat']);
-                $onProgress();
                 $this->assertFileContent($tempFile, $expectedSize, $expectedHash);
             }
         }
@@ -728,17 +727,17 @@ class StorageSyncService {
      * Copies a source file inside the kernel when it shares a filesystem with the local Nextcloud storage.
      * XFS and Btrfs then share the data blocks, so even huge files are imported at once and use no extra space.
      *
-     * This bypasses Nextcloud's storage wrappers: quota is checked here, and antivirus apps see the file
-     * in their background scan instead of while it is written.
+     * This bypasses Nextcloud's storage wrappers. Quota is checked here. The Antivirus app would only see the
+     * file in its background scan, so administrators have to allow direct imports when that app is active.
      *
      * @return bool false when the file has to be written through Nextcloud instead
      */
     private function copyDirectly(string $sourcePath, File $destination, Folder $parent, array $expectedStat): bool {
-        if (!$this->config->isDirectLocalImportEnabled()) {
-            return false;
-        }
+        $mode = $this->config->getDirectLocalImportMode();
         $storage = $destination->getStorage();
-        if (!$storage->isLocal() || $storage->instanceOfStorage('OC\\Files\\Storage\\Wrapper\\Encryption')) {
+        if ($mode === 'no' || !$storage->isLocal()
+            || $storage->instanceOfStorage('OC\\Files\\Storage\\Wrapper\\Encryption')
+            || ($mode !== 'yes' && $storage->instanceOfStorage('OCA\\Files_Antivirus\\AvirWrapper'))) {
             return false;
         }
         $targetPath = $storage->getLocalFile($destination->getInternalPath());
@@ -755,7 +754,7 @@ class StorageSyncService {
             throw new RuntimeException('Not enough space for the storage import');
         }
 
-        $this->readSource($sourcePath, $expectedStat, static function ($source) use ($targetPath, $size): void {
+        $this->readSource($sourcePath, $expectedStat, function ($source) use ($targetPath, $size): void {
             $target = @fopen($targetPath, 'wb');
             if ($target === false) {
                 throw new RuntimeException('Unable to write a storage file');
@@ -766,6 +765,7 @@ class StorageSyncService {
                     if (!$bytes) {
                         throw new RuntimeException('Unable to write a complete storage file');
                     }
+                    ($this->onProgress)();
                 }
             } finally {
                 fclose($target);
@@ -776,13 +776,15 @@ class StorageSyncService {
     }
 
     private function writeSourceToVfs(string $sourcePath, File $destination, array $expectedStat): void {
-        $this->readSource($sourcePath, $expectedStat, static function ($source) use ($destination): void {
+        $this->readSource($sourcePath, $expectedStat, function ($source) use ($destination): void {
+            ProgressStreamFilter::attach($source, $this->onProgress);
             $destination->putContent($source);
         });
     }
 
     private function hashSource(string $sourcePath, array $expectedStat): string {
-        return $this->readSource($sourcePath, $expectedStat, static function ($source): string {
+        return $this->readSource($sourcePath, $expectedStat, function ($source): string {
+            ProgressStreamFilter::attach($source, $this->onProgress);
             $hashContext = hash_init('sha256');
             hash_update_stream($hashContext, $source);
             return hash_final($hashContext);
@@ -856,6 +858,7 @@ class StorageSyncService {
             throw new RuntimeException('Unable to verify a storage file');
         }
         try {
+            ProgressStreamFilter::attach($stream, $this->onProgress);
             $hashContext = hash_init('sha256');
             $bytes = hash_update_stream($hashContext, $stream);
             if ($bytes === false) {

@@ -810,6 +810,20 @@ class StorageSyncServiceIntegrationTest {
 			['OC\\Files\\Storage\\Wrapper\\Encryption']);
 	}
 
+	public function testScanningStorageIsOnlyWrittenDirectlyWhenAllowed(): void {
+		$wrappers = ['OCA\\Files_Antivirus\\AvirWrapper'];
+		$this->withLocalStorage('task-clone-scanned', $this->assertStreamedImport(...), $wrappers);
+		$this->withLocalStorage('task-clone-allowed', function (array $fixture, TestLocalStorage $storage): void {
+			$fixture['appConfig']->setAppValue('nddownloader_qbit', 'direct_local_import', 'yes');
+			$this->writeSource($fixture, 'file.bin', 'content');
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'file.bin', 7),
+			], 'file.bin'));
+			assert($result['synced'] === true);
+			assert(count($storage->updated) === 1);
+		}, $wrappers);
+	}
+
 	public function testStorageOnAnotherDeviceIsStreamed(): void {
 		$shared = '/dev/shm';
 		if (!is_dir($shared) || !is_writable($shared) || stat($shared)['dev'] === stat(sys_get_temp_dir())['dev']) {
@@ -908,25 +922,52 @@ class StorageSyncServiceIntegrationTest {
 		}
 	}
 
-	public function testImportReportsProgressSoLocksCanBeKeptAlive(): void {
+	public function testStreamedImportReportsProgressDuringEveryLongStep(): void {
 		$fixture = $this->createFixture(taskId: 'task-keepalive-1');
 		try {
-			$this->writeSource($fixture, 'pack/a.bin', 'first');
-			$this->writeSource($fixture, 'pack/b.bin', 'second');
-			$statuses = [];
+			$size = 1000000;
+			$this->writeSource($fixture, 'file.bin', random_bytes($size));
+			$reports = ['hashing' => 0, 'copying' => 0, 'verifying' => 0];
+			$step = 'hashing';
+			$fixture['tasks']->onUpdate = static function (string $taskId, array $fields) use (&$step): void {
+				$entry = array_values(json_decode($fields['import_manifest'] ?? '{"files":[]}', true)['files'])[0] ?? [];
+				if ($step === 'hashing' && ($entry['source']['sha256'] ?? null) !== null) {
+					$step = 'copying';
+				}
+			};
+			$file = null;
 			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
-				$this->taskFile($fixture, 'pack/a.bin', 5), $this->taskFile($fixture, 'pack/b.bin', 6),
-			], 'pack'), '', function () use (&$statuses, $fixture): void {
-				$raw = $fixture['tasks']->records[$fixture['taskId']]['import_manifest'];
-				$statuses[] = $raw === null ? 'unplanned' : implode(',', array_column(json_decode($raw, true)['files'], 'status'));
+				$this->taskFile($fixture, 'file.bin', $size),
+			], 'file.bin'), '', function () use (&$reports, &$step, &$file, $fixture, $size): void {
+				$file ??= array_values($fixture['userRoot']->getChildren())[0] ?? null;
+				if ($step === 'copying' && $file?->getSize() === $size) {
+					$step = 'verifying';
+				}
+				$reports[$step]++;
 			});
-			assert($result['synced'] === true);
-			// Each long step (checksum, copy, verification) of each file is reported separately.
-			foreach (['planned,planned', 'writing,planned', 'imported,planned', 'imported,writing'] as $expected) {
-				assert(in_array($expected, $statuses, true), $expected . ' missing in ' . implode(' | ', $statuses));
+			assert($result['synced'] === true, $result['message'] ?? 'Import should succeed');
+			foreach ($reports as $name => $count) {
+				assert($count >= 10, 'Only ' . $count . ' progress reports while ' . $name);
 			}
 		} finally {
 			$this->removeDirRecursive($fixture['tempDir']);
 		}
+	}
+
+	public function testDirectImportReportsProgressForEveryFile(): void {
+		$this->withLocalStorage('task-keepalive-direct', function (array $fixture): void {
+			$files = [];
+			for ($i = 0; $i < 5; $i++) {
+				$this->writeSource($fixture, 'pack/' . $i, 'x');
+				$files[] = $this->taskFile($fixture, 'pack/' . $i, 1);
+			}
+			$reports = 0;
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, $files, 'pack'), '',
+				static function () use (&$reports): void {
+					$reports++;
+				});
+			assert($result['synced'] === true);
+			assert($reports >= 5);
+		});
 	}
 }

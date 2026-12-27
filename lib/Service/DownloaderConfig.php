@@ -66,9 +66,9 @@ class DownloaderConfig {
         return $backend;
     }
 
-    /** Emergency switch: occ config:app:set nddownloader_qbit direct_local_import --value no */
-    public function isDirectLocalImportEnabled(): bool {
-        return $this->config->getAppValue(self::APP_ID, 'direct_local_import', 'yes') !== 'no';
+    /** "auto" (default), "yes" (also with the Antivirus app) or "no"; set with occ, see the README. */
+    public function getDirectLocalImportMode(): string {
+        return (string)$this->config->getAppValue(self::APP_ID, 'direct_local_import', 'auto');
     }
 
     public function getDefaultDownloader(): string {

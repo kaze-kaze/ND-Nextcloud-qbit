@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Finished downloads that share a filesystem with a local, unencrypted Nextcloud data directory are now copied inside the kernel instead of being streamed through PHP. On XFS (with reflink) and Btrfs both copies share their data blocks, so imports finish almost immediately and no longer use the space twice. Other storage, such as object storage, encrypted storage, or another filesystem, keeps the streamed copy with SHA-256 verification.
-- **Antivirus:** directly copied files are not scanned while they are written. Nextcloud's Antivirus app checks them in its background scan instead, which reports or deletes infected files depending on its settings. Run `occ config:app:set nddownloader_qbit direct_local_import --value no` to stream all imports again.
+- **Antivirus:** while Nextcloud's Antivirus app is active, imports are still streamed and scanned as before. Administrators can allow direct imports with `occ config:app:set nddownloader_qbit direct_local_import --value yes`; the Antivirus app then checks imported files in its background scan instead of while they are written. The value `no` disables direct imports.
 - Checksums are only calculated for streamed copies, right before each file is copied.
 
 ### Fixed
