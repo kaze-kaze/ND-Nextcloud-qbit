@@ -667,8 +667,8 @@ class StorageSyncService {
             $name = (string)$entry['tempName'];
             if ($parent->nodeExists($name)) {
                 $candidate = $parent->get($name);
-                // Without a recorded ID, the import was interrupted right after creating this randomly named file.
-                if ($candidate instanceof File && $entry['tempId'] === null) {
+                // Without a recorded ID, the import was interrupted right after creating this randomly named, empty file.
+                if ($candidate instanceof File && $entry['tempId'] === null && $candidate->getSize() === 0) {
                     $entry['tempId'] = $this->nodeId($candidate);
                     $this->persistManifest($taskId, $manifest);
                 }

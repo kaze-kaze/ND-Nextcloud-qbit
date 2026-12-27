@@ -894,6 +894,27 @@ class StorageSyncServiceIntegrationTest {
 		}
 	}
 
+	public function testForeignFileWithTheTemporaryNameIsNeverOverwritten(): void {
+		$fixture = $this->createFixture(taskId: 'task-foreign-temp');
+		try {
+			$this->writeSource($fixture, 'file.bin', 'content');
+			$task = $this->task($fixture, [$this->taskFile($fixture, 'file.bin', 7)], 'file.bin');
+			Folder::$afterNewFile = static function (): void {
+				throw new RuntimeException('Simulated interruption before the file ID is recorded');
+			};
+			assert($fixture['service']->syncCompletedTask($fixture['userId'], $task)['synced'] === false);
+			$foreign = array_values($fixture['userRoot']->getChildren())[0];
+			assert($foreign instanceof File);
+			$this->putVfsFile($foreign, 'user data');
+			assert($fixture['service']->syncCompletedTask($fixture['userId'], $task)['synced'] === true);
+			assert($foreign->getContent() === 'user data');
+			assert($this->vfsFile($fixture['userRoot'], 'file.bin')->getContent() === 'content');
+		} finally {
+			Folder::$afterNewFile = null;
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
 	public function testRetryDoesNotCountItsOwnTemporaryFileAgainstTheQuota(): void {
 		$this->withLocalStorage('task-clone-quota-retry', function (array $fixture): void {
 			$this->writeSource($fixture, 'file.bin', 'content');

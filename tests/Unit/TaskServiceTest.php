@@ -889,6 +889,37 @@ class TaskServiceTest {
         assert($fixture['repository']->getTask($record['task_id'])['import_state'] === 'imported');
     }
 
+    /** Installing or updating any app changes the prefix of Nextcloud's Redis locks and hides existing ones. */
+    public function testRunningImportIsNotStartedAgainWhenItsLocksAreInvisible(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true]);
+        $fixture['storage']->progressReports = 1;
+        $polled = null;
+        $fixture['storage']->duringSync = static function () use ($fixture, $record, &$polled): void {
+            $fixture['storage']->duringSync = null;
+            $fixture['locks']->hideHeldLocks();
+            $polled = array_column($fixture['repository']->getPendingTasks(), 'task_id');
+            $fixture['service']->process($record['task_id']);
+        };
+        $fixture['service']->process($record['task_id']);
+        assert($polled === [], 'A running import must not be queued again');
+        assert(count($fixture['storage']->syncCalls) === 1, 'A running import must not be started twice');
+        $done = $fixture['repository']->getTask($record['task_id']);
+        assert($done['import_state'] === 'imported' && $done['next_attempt'] === 0);
+    }
+
+    public function testImportOfAKilledProcessIsRetriedSoon(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true]);
+        $fixture['storage']->progressReports = 1;
+        $claimedUntil = null;
+        $fixture['storage']->duringSync = static function () use ($fixture, $record, &$claimedUntil): void {
+            $claimedUntil = $fixture['repository']->getTask($record['task_id'])['next_attempt'];
+        };
+        $fixture['service']->process($record['task_id']);
+        assert($claimedUntil > time() + 300 && $claimedUntil <= time() + 600);
+    }
+
     public function testLocksAreNotRenewedOnEveryProgressReport(): void {
         $fixture = $this->createFixture();
         $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true]);
@@ -1151,6 +1182,7 @@ class TaskServiceTestStorage extends StorageSyncService {
     public array $locksDuringSync = [];
     public ?RuntimeException $syncException = null;
     public int $progressReports = 0;
+    public ?\Closure $duringSync = null;
 
     public function __construct(private TaskServiceTestLockingProvider $locks) {
     }
@@ -1162,6 +1194,9 @@ class TaskServiceTestStorage extends StorageSyncService {
     public function syncCompletedTask(string $userId, array $task, string $targetSubfolder = '', ?callable $onProgress = null): array {
         for ($report = 0; $report < $this->progressReports; $report++) {
             $onProgress();
+        }
+        if ($this->duringSync !== null) {
+            ($this->duringSync)();
         }
         $this->syncCalls[] = ['userId' => $userId, 'task' => $task, 'targetFolder' => $targetSubfolder];
         $this->locksDuringSync[] = array_keys($this->locks->held);
@@ -1191,6 +1226,10 @@ class TaskServiceTestLockingProvider implements ILockingProvider {
     /** @var list<array{string, int}> */
     public array $changes = [];
     public bool $renewalFails = false;
+
+    public function hideHeldLocks(): void {
+        $this->held = [];
+    }
 
     public function changeLock(string $path, int $targetType): void {
         if ($this->renewalFails || !isset($this->held[$path]) || $this->held[$path] === $targetType) {

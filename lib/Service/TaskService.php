@@ -24,8 +24,9 @@ class TaskService {
     private const REFRESH_RETRY_DELAY = 300;
     /** Delay before retrying an import whose target folder is used by another import. */
     private const BUSY_FOLDER_DELAY = 60;
-    /** Nextcloud drops locks after an hour by default, which is shorter than large streamed imports. */
-    private const LOCK_RENEWAL_INTERVAL = 60;
+    /** Time after which an import that stopped reporting progress may be started again. */
+    private const IMPORT_LEASE = 600;
+    private const LEASE_RENEWAL_INTERVAL = 60;
 
     public function __construct(
         private DownloaderRegistry $downloaders,
@@ -378,7 +379,7 @@ class TaskService {
                     $result = $this->locked($folderLock, function () use ($id, $record, $task, $targetFolder, $folderLock): array {
                         $this->tasks->updateTask($id, ['import_state' => 'importing', 'import_error' => '']);
                         return $this->storage->syncCompletedTask($record['user_id'], $task, $targetFolder,
-                            $this->lockRenewal('task:' . $id, $folderLock));
+                            $this->importLease($id, ['task:' . $id, $folderLock]));
                     });
                     if (empty($result['synced'])) {
                         throw new \RuntimeException($result['message'] ?? 'Import failed');
@@ -622,16 +623,22 @@ class TaskService {
         }
     }
 
-    /** Returns a callback that extends the lifetime of held locks at most once per renewal interval. */
-    private function lockRenewal(string ...$keys): \Closure {
+    /**
+     * Returns a callback that keeps other processes away from a running import, at most once per renewal interval.
+     *
+     * Locks alone are not enough: Nextcloud drops them after an hour by default, and installing or updating any
+     * app changes the prefix of Redis locks, which hides existing locks from new processes.
+     */
+    private function importLease(string $id, array $lockKeys): \Closure {
         $renewedAt = 0;
-        return function () use ($keys, &$renewedAt): void {
-            if (time() - $renewedAt < self::LOCK_RENEWAL_INTERVAL) {
+        return function () use ($id, $lockKeys, &$renewedAt): void {
+            if (time() - $renewedAt < self::LEASE_RENEWAL_INTERVAL) {
                 return;
             }
             $renewedAt = time();
+            $this->tasks->updateTask($id, ['next_attempt' => $renewedAt + self::IMPORT_LEASE]);
             try {
-                foreach ($keys as $key) {
+                foreach ($lockKeys as $key) {
                     // Changing a lock restarts its lifetime. While it is shared, others still cannot lock it exclusively.
                     $this->locks->changeLock($this->lockPath($key), ILockingProvider::LOCK_SHARED);
                     $this->locks->changeLock($this->lockPath($key), ILockingProvider::LOCK_EXCLUSIVE);
