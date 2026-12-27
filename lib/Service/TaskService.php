@@ -175,7 +175,7 @@ class TaskService {
 
     public function control(string $userId, string $id, string $action): array {
         return $this->locked('task:' . $id, function () use ($userId, $id, $action): array {
-            $record = $this->owned($userId, $id);
+            $record = $this->ownedIdle($userId, $id);
             if ($record['delete_pending']) {
                 throw new TaskException('Task removal is in progress');
             }
@@ -197,7 +197,7 @@ class TaskService {
 
     public function queueImport(string $userId, string $id): array {
         return $this->locked('task:' . $id, function () use ($userId, $id): array {
-            $record = $this->owned($userId, $id);
+            $record = $this->ownedIdle($userId, $id);
             if ($record['delete_pending'] || $record['downloader'] === 'legacy') {
                 throw new TaskException('This task cannot be imported');
             }
@@ -215,7 +215,7 @@ class TaskService {
 
     public function remove(string $userId, string $id, bool $deleteFiles): bool {
         return $this->locked('task:' . $id, function () use ($userId, $id, $deleteFiles): bool {
-            $record = $this->owned($userId, $id);
+            $record = $this->ownedIdle($userId, $id);
             if ($record['downloader'] === 'legacy') {
                 if ($deleteFiles) {
                     throw new TaskException('Legacy records can only be removed without deleting files');
@@ -257,7 +257,7 @@ class TaskService {
      */
     public function forget(string $userId, string $id): void {
         $this->locked('task:' . $id, function () use ($userId, $id): void {
-            $record = $this->owned($userId, $id);
+            $record = $this->ownedIdle($userId, $id);
             if ($record['downloader'] !== 'legacy') {
                 if (!$record['delete_pending']) {
                     // Same check as Remove: a task the downloader still reports must be removed normally.
@@ -377,7 +377,11 @@ class TaskService {
                         'backendInstance' => $record['backend_instance'],
                     ]);
                     $result = $this->locked($folderLock, function () use ($id, $record, $task, $targetFolder, $folderLock): array {
-                        $this->tasks->updateTask($id, ['import_state' => 'importing', 'import_error' => '']);
+                        if ($this->tasks->isFolderBusy($id, $record['user_id'], $targetFolder)) {
+                            throw new LockedException($folderLock);
+                        }
+                        $this->tasks->updateTask($id, ['import_state' => 'importing', 'import_error' => '',
+                            'next_attempt' => time() + self::IMPORT_LEASE]);
                         return $this->storage->syncCompletedTask($record['user_id'], $task, $targetFolder,
                             $this->importLease($id, ['task:' . $id, $folderLock]));
                     });
@@ -388,7 +392,12 @@ class TaskService {
                         'destination' => $result['destination'] ?? '', 'import_error' => '', 'retry_count' => 0, 'next_attempt' => 0]);
                 } catch (LockedException) {
                     // Another import into the same folder is running. Waiting for it is not a failure.
-                    $this->tasks->updateTask($id, ['next_attempt' => time() + self::BUSY_FOLDER_DELAY]);
+                    $fields = ['next_attempt' => time() + self::BUSY_FOLDER_DELAY];
+                    if ($record['import_state'] === 'importing') {
+                        // Left behind by a killed process; a waiting import must not look like a running one.
+                        $fields['import_state'] = 'pending';
+                    }
+                    $this->tasks->updateTask($id, $fields);
                 } catch (\Throwable $e) {
                     $attempts = (int)$record['retry_count'] + 1;
                     $exhausted = $attempts >= self::MAX_AUTOMATIC_IMPORT_ATTEMPTS;
@@ -637,16 +646,25 @@ class TaskService {
             }
             $renewedAt = time();
             $this->tasks->updateTask($id, ['next_attempt' => $renewedAt + self::IMPORT_LEASE]);
-            try {
-                foreach ($lockKeys as $key) {
+            foreach ($lockKeys as $key) {
+                try {
                     // Changing a lock restarts its lifetime. While it is shared, others still cannot lock it exclusively.
                     $this->locks->changeLock($this->lockPath($key), ILockingProvider::LOCK_SHARED);
                     $this->locks->changeLock($this->lockPath($key), ILockingProvider::LOCK_EXCLUSIVE);
+                } catch (LockedException) {
+                    $this->logger->warning('An import lock expired before it could be renewed', ['app' => 'nddownloader_qbit']);
                 }
-            } catch (LockedException) {
-                $this->logger->warning('An import lock expired before it could be renewed', ['app' => 'nddownloader_qbit']);
             }
         };
+    }
+
+    /** A running import may hold a lock that is invisible to this process, so its database claim counts too. */
+    private function ownedIdle(string $userId, string $id): array {
+        $record = $this->owned($userId, $id);
+        if ($record['import_state'] === 'importing' && (int)$record['next_attempt'] > time()) {
+            throw new LockedException('task:' . $id);
+        }
+        return $record;
     }
 
     private function lockPath(string $key): string {

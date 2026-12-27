@@ -908,6 +908,67 @@ class TaskServiceTest {
         assert($done['import_state'] === 'imported' && $done['next_attempt'] === 0);
     }
 
+    public function testUserActionsDoNotDisturbARunningImportWhoseLocksAreInvisible(): void {
+        $actions = [
+            'import' => static fn (TaskService $service, string $id): mixed => $service->queueImport('alice', $id),
+            'remove' => static fn (TaskService $service, string $id): mixed => $service->remove('alice', $id, false),
+            'forget' => static fn (TaskService $service, string $id): mixed => $service->forget('alice', $id),
+            'pause' => static fn (TaskService $service, string $id): mixed => $service->control('alice', $id, 'pause'),
+        ];
+        foreach ($actions as $name => $action) {
+            $fixture = $this->createFixture();
+            $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true]);
+            $refused = false;
+            $fixture['storage']->duringSync = static function () use ($fixture, $record, $action, &$refused): void {
+                $fixture['storage']->duringSync = null;
+                $fixture['locks']->hideHeldLocks();
+                try {
+                    $action($fixture['service'], $record['task_id']);
+                } catch (LockedException) {
+                    $refused = true;
+                }
+                $fixture['service']->process($record['task_id']);
+            };
+            $fixture['service']->process($record['task_id']);
+            assert($refused, 'A running import must be left alone: ' . $name);
+            assert(count($fixture['storage']->syncCalls) === 1, 'The import must not be started twice: ' . $name);
+            assert($fixture['repository']->getTask($record['task_id'])['import_state'] === 'imported');
+        }
+    }
+
+    public function testImportsIntoTheSameFolderWaitEvenWhenLocksAreInvisible(): void {
+        $fixture = $this->createFixture();
+        $complete = ['status' => 'completed', 'downloadComplete' => true];
+        foreach (['running' => 'Movies', 'waiting' => 'Movies', 'elsewhere' => 'Music'] as $id => $folder) {
+            $this->seedTask($fixture, $id, backendId: 'remote-' . $id, remoteChanges: $complete, recordChanges: ['target_folder' => $folder]);
+        }
+        $states = [];
+        $fixture['storage']->duringSync = static function () use ($fixture, &$states): void {
+            $fixture['storage']->duringSync = null;
+            $fixture['locks']->hideHeldLocks();
+            foreach (['waiting', 'elsewhere'] as $id) {
+                $fixture['service']->process($id);
+                $states[$id] = $fixture['repository']->getTask($id)['import_state'];
+            }
+        };
+        $fixture['service']->process('running');
+        assert($states === ['waiting' => 'pending', 'elsewhere' => 'imported']);
+        assert($fixture['repository']->getTask('waiting')['retry_count'] === 0);
+
+        $fixture['repository']->updateTask('waiting', ['next_attempt' => 0]);
+        $fixture['service']->process('waiting');
+        assert($fixture['repository']->getTask('waiting')['import_state'] === 'imported');
+    }
+
+    public function testWaitingImportOfAKilledProcessDoesNotLookLikeARunningOne(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true],
+            recordChanges: ['target_folder' => 'Movies', 'import_state' => 'importing', 'next_attempt' => time() - 1]);
+        $fixture['locks']->heldElsewhere = [hash('sha256', 'nddownloader_qbit/destination:alice:Movies')];
+        $fixture['service']->process($record['task_id']);
+        assert($fixture['repository']->getTask($record['task_id'])['import_state'] === 'pending');
+    }
+
     public function testImportOfAKilledProcessIsRetriedSoon(): void {
         $fixture = $this->createFixture();
         $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true]);
@@ -932,9 +993,11 @@ class TaskServiceTest {
         $fixture = $this->createFixture();
         $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true]);
         $fixture['storage']->progressReports = 1;
-        $fixture['locks']->renewalFails = true;
+        $fixture['locks']->renewalFails = [hash('sha256', 'nddownloader_qbit/task:' . $record['task_id'])];
         $fixture['service']->process($record['task_id']);
         assert($fixture['repository']->getTask($record['task_id'])['import_state'] === 'imported');
+        assert(array_unique(array_column($fixture['locks']->changes, 0)) === [hash('sha256', 'nddownloader_qbit/destination:alice:')],
+            'The other lock is still renewed');
     }
 }
 
@@ -1001,6 +1064,12 @@ class TaskServiceTestRepository extends TaskOwnershipService {
 
     public function getUserTasks(string $userId): array {
         return array_values(array_filter($this->records, static fn (array $record): bool => $record['user_id'] === $userId));
+    }
+
+    public function isFolderBusy(string $taskId, string $userId, string $targetFolder): bool {
+        return array_filter($this->records, static fn (array $record): bool => $record['task_id'] !== $taskId
+            && $record['user_id'] === $userId && $record['target_folder'] === $targetFolder
+            && $record['import_state'] === 'importing' && (int)$record['next_attempt'] > time()) !== [];
     }
 
     public function getPendingTasks(int $limit = 100): array {
@@ -1225,14 +1294,15 @@ class TaskServiceTestLockingProvider implements ILockingProvider {
     public array $heldElsewhere = [];
     /** @var list<array{string, int}> */
     public array $changes = [];
-    public bool $renewalFails = false;
+    /** @var list<string> Paths whose lock has expired. */
+    public array $renewalFails = [];
 
     public function hideHeldLocks(): void {
         $this->held = [];
     }
 
     public function changeLock(string $path, int $targetType): void {
-        if ($this->renewalFails || !isset($this->held[$path]) || $this->held[$path] === $targetType) {
+        if (in_array($path, $this->renewalFails, true) || !isset($this->held[$path]) || $this->held[$path] === $targetType) {
             throw new LockedException($path);
         }
         $this->changes[] = [$path, $targetType];

@@ -739,8 +739,11 @@ class StorageSyncService {
     private function copyDirectly(string $sourcePath, File $destination, Folder $parent, array $expectedStat): bool {
         $mode = $this->config->getDirectLocalImportMode();
         $storage = $destination->getStorage();
-        if ($mode === 'no' || !$storage->isLocal()
+        if ($mode === 'no' || !$storage->isLocal() || !$destination->isUpdateable()
             || $storage->instanceOfStorage('OC\\Files\\Storage\\Wrapper\\Encryption')
+            // Like Nextcloud's own local copies, leave storages with extra access rules to their wrappers.
+            || $storage->instanceOfStorage('OCA\\GroupFolders\\ACL\\ACLStorageWrapper')
+            || $storage->instanceOfStorage('OCA\\FilesAccessControl\\StorageWrapper')
             || ($mode !== 'yes' && $storage->instanceOfStorage('OCA\\Files_Antivirus\\AvirWrapper'))) {
             return false;
         }
@@ -752,10 +755,13 @@ class StorageSyncService {
         }
 
         $size = $expectedStat['size'];
-        $free = $parent->getFreeSpace();
-        // Negative values mean that no limit is known. A retry overwrites what it has already written.
-        if ($free !== false && $free >= 0 && $free + $destination->getSize() < $size) {
-            throw new RuntimeException('Not enough space for the storage import');
+        // Only a quota limits the import: shared data blocks need no free disk space.
+        if ($storage->instanceOfStorage('OC\\Files\\Storage\\Wrapper\\Quota') && $storage->getQuota() >= 0) {
+            $free = $parent->getFreeSpace();
+            // Negative values mean that no limit is known. A retry overwrites what it has already written.
+            if ($free !== false && $free >= 0 && $free + $destination->getSize() < $size) {
+                throw new RuntimeException('Not enough space for the storage import');
+            }
         }
 
         $this->readSource($sourcePath, $expectedStat, function ($source) use ($targetPath, $size): void {
@@ -787,10 +793,12 @@ class StorageSyncService {
     }
 
     private function hashSource(string $sourcePath, array $expectedStat): string {
-        return $this->readSource($sourcePath, $expectedStat, function ($source): string {
+        return $this->readSource($sourcePath, $expectedStat, function ($source) use ($expectedStat): string {
             ProgressStreamFilter::attach($source, $this->onProgress);
             $hashContext = hash_init('sha256');
-            hash_update_stream($hashContext, $source);
+            if (hash_update_stream($hashContext, $source) !== $expectedStat['size']) {
+                throw new RuntimeException('Unable to read a listed task file');
+            }
             return hash_final($hashContext);
         });
     }

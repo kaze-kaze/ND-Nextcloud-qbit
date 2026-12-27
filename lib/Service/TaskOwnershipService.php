@@ -79,6 +79,20 @@ class TaskOwnershipService {
         return array_map($this->normalizeRow(...), $rows);
     }
 
+    /** Whether another import into the same folder is running, even if its lock is invisible to this process. */
+    public function isFolderBusy(string $taskId, string $userId, string $targetFolder): bool {
+        $qb = $this->db->getQueryBuilder();
+        $result = $qb->select('target_folder')->from('ndqbit_tasks')
+            ->where($qb->expr()->eq('user_id', $qb->createNamedParameter($userId)))
+            ->andWhere($qb->expr()->neq('task_id', $qb->createNamedParameter($taskId)))
+            ->andWhere($qb->expr()->eq('import_state', $qb->createNamedParameter('importing')))
+            ->andWhere($qb->expr()->gt('next_attempt', $qb->createNamedParameter(time(), IQueryBuilder::PARAM_INT)))
+            ->executeQuery();
+        $folders = array_map('strval', $result->fetchFirstColumn());
+        $result->closeCursor();
+        return in_array($targetFolder, $folders, true);
+    }
+
     public function updateTask(string $taskId, array $fields): void {
         $fields['updated_at'] = time();
         $qb = $this->db->getQueryBuilder();

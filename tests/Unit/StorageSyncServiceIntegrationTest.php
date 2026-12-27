@@ -842,6 +842,7 @@ class StorageSyncServiceIntegrationTest {
 
 	public function testDirectImportRespectsTheUserQuota(): void {
 		$this->withLocalStorage('task-clone-quota', function (array $fixture, TestLocalStorage $storage): void {
+			$storage->quota = 100;
 			Folder::$freeSpace = 7;
 			$this->writeSource($fixture, 'file.bin', 'too large');
 			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
@@ -852,6 +853,65 @@ class StorageSyncServiceIntegrationTest {
 			assert($fixture['userRoot']->getChildren() === [], 'No partial file may remain');
 			assert($storage->updated === []);
 		});
+	}
+
+	public function testDirectImportNeedsNoFreeDiskSpaceWithoutAQuota(): void {
+		foreach ([null, -3] as $quota) {
+			$this->withLocalStorage('task-clone-full-disk', function (array $fixture, TestLocalStorage $storage) use ($quota): void {
+				$storage->quota = $quota;
+				Folder::$freeSpace = 0;
+				$this->writeSource($fixture, 'file.bin', 'content');
+				$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+					$this->taskFile($fixture, 'file.bin', 7),
+				], 'file.bin'));
+				assert($result['synced'] === true, $result['message'] ?? 'Shared data blocks need no free space');
+			});
+		}
+	}
+
+	/** Nextcloud must refuse the write itself, before any data reaches somebody else's folder. */
+	public function testFilesWithoutUpdatePermissionAreNotWrittenDirectly(): void {
+		File::$updateable = false;
+		try {
+			$this->withLocalStorage('task-clone-create-only', $this->assertStreamedImport(...));
+		} finally {
+			File::$updateable = true;
+		}
+	}
+
+	public function testStorageWithAccessRulesIsNotWrittenDirectly(): void {
+		foreach (['OCA\\GroupFolders\\ACL\\ACLStorageWrapper', 'OCA\\FilesAccessControl\\StorageWrapper'] as $wrapper) {
+			$this->withLocalStorage('task-clone-rules', $this->assertStreamedImport(...), [$wrapper]);
+		}
+	}
+
+	public function testChecksumOfAnIncompletelyReadSourceIsNotRecorded(): void {
+		$fixture = $this->createFixture(taskId: 'task-read-error');
+		try {
+			$content = random_bytes(300000);
+			$source = $this->writeSource($fixture, 'file.bin', $content);
+			$task = $this->task($fixture, [$this->taskFile($fixture, 'file.bin', strlen($content))], 'file.bin');
+			$reports = 0;
+			// The first report precedes the file; the second one comes from the first chunk that is hashed.
+			$readError = static function () use (&$reports, $source): void {
+				if (++$reports === 2) {
+					foreach (get_resources('stream') as $stream) {
+						if ((stream_get_meta_data($stream)['uri'] ?? '') === $source) {
+							fseek($stream, 0, SEEK_END);
+						}
+					}
+				}
+			};
+			$first = $fixture['service']->syncCompletedTask($fixture['userId'], $task, '', $readError);
+			assert($reports >= 2 && $first['synced'] === false);
+			assert(array_values($this->manifest($fixture)['files'])[0]['source']['sha256'] === null);
+
+			$second = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+			assert($second['synced'] === true, $second['message'] ?? 'A retry must not depend on the failed read');
+			assert($this->vfsFile($fixture['userRoot'], 'file.bin')->getContent() === $content);
+		} finally {
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
 	}
 
 	public function testDirectImportRejectsASourceReplacedAfterPlanning(): void {
@@ -916,7 +976,8 @@ class StorageSyncServiceIntegrationTest {
 	}
 
 	public function testRetryDoesNotCountItsOwnTemporaryFileAgainstTheQuota(): void {
-		$this->withLocalStorage('task-clone-quota-retry', function (array $fixture): void {
+		$this->withLocalStorage('task-clone-quota-retry', function (array $fixture, TestLocalStorage $storage): void {
+			$storage->quota = 7;
 			$this->writeSource($fixture, 'file.bin', 'content');
 			$task = $this->task($fixture, [$this->taskFile($fixture, 'file.bin', 7)], 'file.bin');
 			$interrupted = false;

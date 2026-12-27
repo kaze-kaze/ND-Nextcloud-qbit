@@ -5,6 +5,17 @@ All notable changes to **ND Downloader** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.1] - 2026-12-27
+
+### Fixed
+- Imports into a shared folder where the user may create but not change files are refused before any data is written. Version 2.2.0 left the complete temporary file in that folder. Storage with Team folders permission rules or File access control is written through Nextcloud again.
+- Direct imports are no longer refused as exceeding the quota when a user without a quota imports a file larger than the free disk space. Shared data blocks need no additional space.
+- A read error while a source file is checksummed no longer makes every later retry fail.
+- **Import to Files**, **Remove**, **Forget**, pause and resume leave a running import alone even if its Redis lock is hidden because an app was installed or updated. Another import into the same folder waits in that case, too.
+
+### Upgrading
+- When updating from 2.1.x, wait until running imports have finished. Those versions do not record that an import is running, so the new version would start it again.
+
 ## [2.2.0] - 2026-12-27
 
 ### Changed

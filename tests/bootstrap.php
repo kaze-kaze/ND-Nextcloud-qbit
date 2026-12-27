@@ -234,6 +234,7 @@ namespace OCP\Files {
 
     if (!class_exists(File::class)) {
         class File extends Node {
+            public static bool $updateable = true;
             protected string $content = '';
             public static bool $simulatePartialWriteFailure = false;
             /** Called once in the middle of the next write. */
@@ -255,6 +256,10 @@ namespace OCP\Files {
                 if ($this->diskPath() !== null) {
                     file_put_contents($this->diskPath(), $content);
                 }
+            }
+
+            public function isUpdateable(): bool {
+                return self::$updateable;
             }
 
             public function putContent($content): void {
@@ -490,6 +495,8 @@ namespace OCA\NdDownloaderQbit\Tests\Support {
     final class TestLocalStorage {
         /** @var list<string> Internal paths whose file cache entry was refreshed. */
         public array $updated = [];
+        /** Quota of the user; null means a storage without quota support, -3 an unlimited quota. */
+        public int|float|null $quota = null;
 
         public function __construct(private string $root, private array $wrappers = []) {
         }
@@ -499,7 +506,12 @@ namespace OCA\NdDownloaderQbit\Tests\Support {
         }
 
         public function instanceOfStorage(string $class): bool {
-            return in_array(ltrim($class, '\\'), $this->wrappers, true);
+            return in_array(ltrim($class, '\\'), $this->wrappers, true)
+                || ($this->quota !== null && ltrim($class, '\\') === 'OC\\Files\\Storage\\Wrapper\\Quota');
+        }
+
+        public function getQuota(): int|float {
+            return $this->quota;
         }
 
         public function getLocalFile(string $internalPath): string {
