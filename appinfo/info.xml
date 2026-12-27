@@ -14,7 +14,7 @@
 - Separate administrator connection settings with encrypted credentials
 - Background file imports with retry tracking and source files retained for seeding
     ]]></description>
-    <version>2.1.2</version>
+    <version>2.2.0</version>
     <licence>AGPL-3.0-or-later</licence>
     <author mail="niowork477@gmail.com">NotUrNio</author>
     <namespace>NdDownloaderQbit</namespace>

@@ -5,6 +5,17 @@ All notable changes to **ND Downloader** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-27
+
+### Changed
+- Finished downloads that share a filesystem with a local, unencrypted Nextcloud data directory are now copied inside the kernel instead of being streamed through PHP. On XFS (with reflink) and Btrfs both copies share their data blocks, so imports finish almost immediately and no longer use the space twice. Other storage, such as object storage, encrypted storage, or another filesystem, keeps the streamed copy with SHA-256 verification.
+- **Antivirus:** directly copied files are not scanned while they are written. Nextcloud's Antivirus app checks them in its background scan instead, which reports or deletes infected files depending on its settings. Run `occ config:app:set nddownloader_qbit direct_local_import --value no` to stream all imports again.
+- Checksums are only calculated for streamed copies, right before each file is copied.
+
+### Fixed
+- An import whose target folder is used by another import now waits for it instead of being shown as failed and using up a retry.
+- Imports running longer than Nextcloud's lock lifetime (one hour by default) renew their locks, so background jobs no longer start the same import a second time.
+
 ## [2.1.2] - 2026-10-29
 
 ### Fixed

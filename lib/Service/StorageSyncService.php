@@ -14,6 +14,9 @@ use RuntimeException;
 use Throwable;
 
 class StorageSyncService {
+    /** One copy_file_range() call handles at most 2 GiB; PHP would stream the rest of a larger request. */
+    private const DIRECT_COPY_CHUNK = 1 << 30;
+
     private DownloadPathMapper $pathMapper;
 
     public function __construct(
@@ -66,8 +69,12 @@ class StorageSyncService {
     /**
      * Imports only the completed, selected files listed by the backend task.
      * Source files remain in the downloader directory for seeding and retries.
+     *
+     * @param ?callable $onProgress called before and between the long steps of each file
      */
-    public function syncCompletedTask(string $userId, array $task, string $targetSubfolder = ''): array {
+    public function syncCompletedTask(string $userId, array $task, string $targetSubfolder = '', ?callable $onProgress = null): array {
+        $onProgress ??= static function (): void {
+        };
         $taskId = is_string($task['id'] ?? null) ? $task['id'] : '';
         $manifest = null;
         $activeFileId = null;
@@ -95,7 +102,8 @@ class StorageSyncService {
             $userFolder = $this->rootFolder->getUserFolder($userId);
             foreach (array_keys($manifest['files']) as $fileId) {
                 $activeFileId = $fileId;
-                $this->importOneFile($userFolder, $taskId, $manifest, $fileId);
+                $onProgress();
+                $this->importOneFile($userFolder, $taskId, $manifest, $fileId, $onProgress);
             }
 
             $destination = $this->manifestDestination($manifest);
@@ -430,12 +438,11 @@ class StorageSyncService {
     private function createManifest(string $userId, array $task, array $context, array $inputFiles, string $targetFolder): array {
         $prepared = [];
         foreach ($inputFiles as $fileId => $descriptor) {
-            $source = $this->inspectSource($descriptor['localPath'], $descriptor['size']);
-            $prepared[$fileId] = [
-                'descriptor' => $descriptor,
-                'stat' => $source['stat'],
-                'sha256' => $source['sha256'],
-            ];
+            $stat = $this->statIdentity($this->pathMapper->assertRegularFile($descriptor['localPath']));
+            if ($stat['size'] !== $descriptor['size']) {
+                throw new RuntimeException('Task file size does not match its manifest');
+            }
+            $prepared[$fileId] = ['descriptor' => $descriptor, 'stat' => $stat];
         }
 
         $relativeParts = [];
@@ -501,7 +508,8 @@ class StorageSyncService {
                     'path' => $item['descriptor']['backendPath'],
                     'size' => $item['descriptor']['size'],
                     'stat' => $item['stat'],
-                    'sha256' => $item['sha256'],
+                    // Only streamed copies need a checksum; it is computed right before copying.
+                    'sha256' => null,
                 ],
                 'pathUnderRoot' => $insideRoot,
                 'targetSegments' => $targetSegments,
@@ -562,24 +570,14 @@ class StorageSyncService {
 
     private function refreshManifestSources(array &$manifest, array $inputFiles): void {
         foreach ($inputFiles as $fileId => $descriptor) {
-            $entry = $manifest['files'][$fileId];
-            if (($entry['status'] ?? '') === 'imported') {
-                $stat = $this->pathMapper->assertRegularFile($descriptor['localPath']);
-                if ($this->statIdentity($stat) !== ($entry['source']['stat'] ?? null)) {
-                    throw new RuntimeException('Task source file changed after planning');
-                }
-                continue;
-            }
-
-            $source = $this->inspectSource($descriptor['localPath'], $descriptor['size']);
-            if ($source['stat'] !== ($entry['source']['stat'] ?? null)
-                || !hash_equals((string)($entry['source']['sha256'] ?? ''), $source['sha256'])) {
+            $stat = $this->pathMapper->assertRegularFile($descriptor['localPath']);
+            if ($this->statIdentity($stat) !== ($manifest['files'][$fileId]['source']['stat'] ?? null)) {
                 throw new RuntimeException('Task source file changed after planning');
             }
         }
     }
 
-    private function importOneFile(Folder $userFolder, string $taskId, array &$manifest, string $fileId): void {
+    private function importOneFile(Folder $userFolder, string $taskId, array &$manifest, string $fileId, callable $onProgress): void {
         $entry = &$manifest['files'][$fileId];
         $targetFolder = $manifest['targetFolder'];
         $targetSegments = $entry['targetSegments'];
@@ -594,7 +592,7 @@ class StorageSyncService {
             if (!$node instanceof File || !$this->sameNodeId($node, $entry['destinationId'] ?? null)) {
                 throw new RuntimeException('Imported destination was removed or changed');
             }
-            $this->assertFileContent($node, (int)$entry['source']['size'], (string)$entry['source']['sha256']);
+            $this->assertImportedFile($node, $entry['source']);
             return;
         }
 
@@ -603,7 +601,7 @@ class StorageSyncService {
             $existing = $parent->get($name);
             $expectedId = $entry['destinationId'] ?? $entry['tempId'] ?? null;
             if ($existing instanceof File && $expectedId !== null && $this->sameNodeId($existing, $expectedId)) {
-                $this->assertFileContent($existing, (int)$entry['source']['size'], (string)$entry['source']['sha256']);
+                $this->assertImportedFile($existing, $entry['source']);
                 $entry['destinationId'] = $this->nodeId($existing);
                 $entry['status'] = 'imported';
                 $this->persistManifest($taskId, $manifest);
@@ -614,23 +612,27 @@ class StorageSyncService {
         }
 
         $tempFile = $this->getOrCreateTempFile($parent, $taskId, $manifest, $fileId);
-        $expectedSize = (int)$entry['source']['size'];
-        $expectedHash = (string)$entry['source']['sha256'];
-
-        if (!$this->fileHasExpectedContent($tempFile, $expectedSize, $expectedHash)) {
-            // In-memory marker so a failure below removes the incomplete temporary file.
-            $entry['status'] = 'writing';
-            $backend = $this->config->getBackend($manifest['task']['downloader']);
-            $descriptor = [
-                'localPath' => $this->pathMapper->backendToLocalPath(
-                    (string)$entry['source']['path'],
-                    $this->pathMapper->normalizeAbsolutePath((string)$backend['downloadDir']),
-                    $this->pathMapper->normalizeAbsolutePath((string)$backend['localDir'])
-                ),
-                'size' => $expectedSize,
-            ];
-            $this->writeSourceToVfs($descriptor['localPath'], $tempFile, $entry['source']['stat']);
-            $this->assertFileContent($tempFile, $expectedSize, $expectedHash);
+        // In-memory marker so a failure below removes the incomplete temporary file.
+        $entry['status'] = 'writing';
+        $backend = $this->config->getBackend($manifest['task']['downloader']);
+        $sourcePath = $this->pathMapper->backendToLocalPath(
+            (string)$entry['source']['path'],
+            $this->pathMapper->normalizeAbsolutePath((string)$backend['downloadDir']),
+            $this->pathMapper->normalizeAbsolutePath((string)$backend['localDir'])
+        );
+        if (!$this->copyDirectly($sourcePath, $tempFile, $parent, $entry['source']['stat'])) {
+            if ($entry['source']['sha256'] === null) {
+                $entry['source']['sha256'] = $this->hashSource($sourcePath, $entry['source']['stat']);
+                $this->persistManifest($taskId, $manifest);
+                $onProgress();
+            }
+            $expectedSize = (int)$entry['source']['size'];
+            $expectedHash = (string)$entry['source']['sha256'];
+            if (!$this->fileHasExpectedContent($tempFile, $expectedSize, $expectedHash)) {
+                $this->writeSourceToVfs($sourcePath, $tempFile, $entry['source']['stat']);
+                $onProgress();
+                $this->assertFileContent($tempFile, $expectedSize, $expectedHash);
+            }
         }
 
         $entry['status'] = 'written';
@@ -641,7 +643,7 @@ class StorageSyncService {
             if (!$existing instanceof File || !$this->sameNodeId($existing, $entry['tempId'])) {
                 throw new RuntimeException('Destination path is already occupied');
             }
-            $this->assertFileContent($existing, $expectedSize, $expectedHash);
+            $this->assertImportedFile($existing, $entry['source']);
             $entry['destinationId'] = $this->nodeId($existing);
             $entry['status'] = 'imported';
             $this->persistManifest($taskId, $manifest);
@@ -722,7 +724,73 @@ class StorageSyncService {
         return $nodes instanceof Node ? $nodes : null;
     }
 
+    /**
+     * Copies a source file inside the kernel when it shares a filesystem with the local Nextcloud storage.
+     * XFS and Btrfs then share the data blocks, so even huge files are imported at once and use no extra space.
+     *
+     * This bypasses Nextcloud's storage wrappers: quota is checked here, and antivirus apps see the file
+     * in their background scan instead of while it is written.
+     *
+     * @return bool false when the file has to be written through Nextcloud instead
+     */
+    private function copyDirectly(string $sourcePath, File $destination, Folder $parent, array $expectedStat): bool {
+        if (!$this->config->isDirectLocalImportEnabled()) {
+            return false;
+        }
+        $storage = $destination->getStorage();
+        if (!$storage->isLocal() || $storage->instanceOfStorage('OC\\Files\\Storage\\Wrapper\\Encryption')) {
+            return false;
+        }
+        $targetPath = $storage->getLocalFile($destination->getInternalPath());
+        $targetStat = is_string($targetPath) ? @lstat($targetPath) : false;
+        if ($targetStat === false || ($targetStat['mode'] & 0170000) !== 0100000
+            || (string)$targetStat['dev'] !== $expectedStat['dev']) {
+            return false;
+        }
+
+        $size = $expectedStat['size'];
+        $free = $parent->getFreeSpace();
+        // Negative values mean that no limit is known.
+        if ($free !== false && $free >= 0 && $free < $size) {
+            throw new RuntimeException('Not enough space for the storage import');
+        }
+
+        $this->readSource($sourcePath, $expectedStat, static function ($source) use ($targetPath, $size): void {
+            $target = @fopen($targetPath, 'wb');
+            if ($target === false) {
+                throw new RuntimeException('Unable to write a storage file');
+            }
+            try {
+                for ($copied = 0; $copied < $size; $copied += $bytes) {
+                    $bytes = stream_copy_to_stream($source, $target, min(self::DIRECT_COPY_CHUNK, $size - $copied));
+                    if (!$bytes) {
+                        throw new RuntimeException('Unable to write a complete storage file');
+                    }
+                }
+            } finally {
+                fclose($target);
+            }
+        });
+        $storage->getUpdater()->update($destination->getInternalPath());
+        return true;
+    }
+
     private function writeSourceToVfs(string $sourcePath, File $destination, array $expectedStat): void {
+        $this->readSource($sourcePath, $expectedStat, static function ($source) use ($destination): void {
+            $destination->putContent($source);
+        });
+    }
+
+    private function hashSource(string $sourcePath, array $expectedStat): string {
+        return $this->readSource($sourcePath, $expectedStat, static function ($source): string {
+            $hashContext = hash_init('sha256');
+            hash_update_stream($hashContext, $source);
+            return hash_final($hashContext);
+        });
+    }
+
+    /** Passes the opened source file to a reader and verifies that it is the planned file before and after. */
+    private function readSource(string $sourcePath, array $expectedStat, callable $reader): mixed {
         $stat = $this->pathMapper->assertRegularFile($sourcePath);
         if ($this->statIdentity($stat) !== $expectedStat) {
             throw new RuntimeException('Task source file changed during import');
@@ -739,7 +807,7 @@ class StorageSyncService {
                 throw new RuntimeException('Task source file changed during import');
             }
 
-            $destination->putContent($stream);
+            $result = $reader($stream);
             // Nextcloud storage implementations may consume and close the input stream.
             $afterRead = is_resource($stream) ? fstat($stream) : $openedStat;
             clearstatcache(true, $sourcePath);
@@ -749,6 +817,7 @@ class StorageSyncService {
                 || $this->statIdentity($afterPath) !== $expectedStat) {
                 throw new RuntimeException('Task source file changed during import');
             }
+            return $result;
         } finally {
             if (is_resource($stream)) {
                 fclose($stream);
@@ -756,39 +825,13 @@ class StorageSyncService {
         }
     }
 
-    private function inspectSource(string $path, int $expectedSize): array {
-        $stat = $this->pathMapper->assertRegularFile($path);
-        $identity = $this->statIdentity($stat);
-        if ($identity['size'] !== $expectedSize) {
-            throw new RuntimeException('Task file size does not match its manifest');
+    /** Files copied directly have no checksum; their recorded node identity and size are checked instead. */
+    private function assertImportedFile(File $file, array $source): void {
+        if ($source['sha256'] !== null) {
+            $this->assertFileContent($file, (int)$source['size'], (string)$source['sha256']);
+        } elseif ($file->getSize() !== $source['size']) {
+            throw new RuntimeException('Storage file content does not match the task source');
         }
-
-        $stream = @fopen($path, 'rb');
-        if ($stream === false) {
-            throw new RuntimeException('Unable to read a listed task file');
-        }
-        try {
-            $openedStat = fstat($stream);
-            if ($openedStat === false || $this->statIdentity($openedStat) !== $identity
-                || ($openedStat['mode'] & 0170000) !== 0100000) {
-                throw new RuntimeException('Task source file changed during validation');
-            }
-
-            $hashContext = hash_init('sha256');
-            $bytes = hash_update_stream($hashContext, $stream);
-            $hash = hash_final($hashContext);
-            $afterRead = fstat($stream);
-            clearstatcache(true, $path);
-            $afterPath = @lstat($path);
-            if ($bytes === false || $bytes !== $expectedSize || $afterRead === false || $afterPath === false
-                || $this->statIdentity($afterRead) !== $identity || $this->statIdentity($afterPath) !== $identity) {
-                throw new RuntimeException('Task source file changed during validation');
-            }
-        } finally {
-            fclose($stream);
-        }
-
-        return ['stat' => $identity, 'sha256' => $hash];
     }
 
     private function assertFileContent(File $file, int $expectedSize, string $expectedHash): void {

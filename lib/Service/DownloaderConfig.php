@@ -66,6 +66,11 @@ class DownloaderConfig {
         return $backend;
     }
 
+    /** Emergency switch: occ config:app:set nddownloader_qbit direct_local_import --value no */
+    public function isDirectLocalImportEnabled(): bool {
+        return $this->config->getAppValue(self::APP_ID, 'direct_local_import', 'yes') !== 'no';
+    }
+
     public function getDefaultDownloader(): string {
         return $this->read()['defaultDownloader'] ?? 'aria2';
     }

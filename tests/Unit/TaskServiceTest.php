@@ -23,6 +23,7 @@ use OCP\Files\IRootFolder;
 use OCP\Http\Client\IClientService;
 use OCP\IConfig;
 use OCP\Lock\ILockingProvider;
+use OCP\Lock\LockedException;
 use OCP\Security\ICrypto;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
@@ -844,6 +845,66 @@ class TaskServiceTest {
         assert($after['next_attempt'] >= $before + 300 && $after['next_attempt'] <= time() + 300);
         assert($fixture['storage']->syncCalls === []);
     }
+
+    public function testImportIntoABusyFolderWaitsInsteadOfFailing(): void {
+        foreach ([['pending', '', 0], ['failed', 'Earlier storage error', 2]] as [$state, $error, $retries]) {
+            $fixture = $this->createFixture();
+            $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true],
+                recordChanges: ['target_folder' => 'Movies', 'import_state' => $state, 'import_error' => $error, 'retry_count' => $retries]);
+            $folderLock = hash('sha256', 'nddownloader_qbit/destination:alice:Movies');
+            $fixture['locks']->heldElsewhere = [$folderLock];
+
+            $before = time();
+            $fixture['service']->process($record['task_id']);
+            $waiting = $fixture['repository']->getTask($record['task_id']);
+            assert($waiting['import_state'] === $state, 'Waiting for another import is not a failure');
+            assert($waiting['import_error'] === $error);
+            assert($waiting['retry_count'] === $retries);
+            assert($waiting['next_attempt'] >= $before + 60 && $waiting['next_attempt'] <= time() + 60);
+            assert($fixture['storage']->syncCalls === []);
+            assert($fixture['locks']->held === []);
+
+            $fixture['locks']->heldElsewhere = [];
+            $fixture['repository']->updateTask($record['task_id'], ['next_attempt' => 0]);
+            $fixture['service']->process($record['task_id']);
+            assert($fixture['repository']->getTask($record['task_id'])['import_state'] === 'imported');
+        }
+    }
+
+    public function testLongImportsRenewTheirLocksWithoutReleasingThem(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true],
+            recordChanges: ['target_folder' => 'Movies']);
+        $taskLock = hash('sha256', 'nddownloader_qbit/task:' . $record['task_id']);
+        $folderLock = hash('sha256', 'nddownloader_qbit/destination:alice:Movies');
+        $fixture['storage']->progressReports = 1;
+
+        $fixture['service']->process($record['task_id']);
+        foreach ([$taskLock, $folderLock] as $path) {
+            $changes = array_values(array_filter($fixture['locks']->changes, static fn (array $change): bool => $change[0] === $path));
+            assert(array_column($changes, 1) === [ILockingProvider::LOCK_SHARED, ILockingProvider::LOCK_EXCLUSIVE],
+                'A lock is renewed by changing it to shared and back');
+        }
+        assert($fixture['locks']->held === []);
+        assert($fixture['repository']->getTask($record['task_id'])['import_state'] === 'imported');
+    }
+
+    public function testLocksAreNotRenewedOnEveryProgressReport(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true]);
+        $fixture['storage']->progressReports = 500;
+        $fixture['service']->process($record['task_id']);
+        assert(count($fixture['locks']->changes) === 4, 'Imports of many small files must not flood the lock backend');
+    }
+
+    public function testImportContinuesWhenALockCannotBeRenewed(): void {
+        $fixture = $this->createFixture();
+        $record = $this->seedTask($fixture, remoteChanges: ['status' => 'completed', 'downloadComplete' => true]);
+        $fixture['storage']->progressReports = 1;
+        $fixture['locks']->renewalFails = true;
+        $fixture['service']->process($record['task_id']);
+        assert($fixture['repository']->getTask($record['task_id'])['import_state'] === 'imported');
+    }
 }
 
 class TaskServiceTestMemoryConfig implements IConfig {
@@ -1089,6 +1150,7 @@ class TaskServiceTestStorage extends StorageSyncService {
     public array $nextcloudFiles = [];
     public array $locksDuringSync = [];
     public ?RuntimeException $syncException = null;
+    public int $progressReports = 0;
 
     public function __construct(private TaskServiceTestLockingProvider $locks) {
     }
@@ -1097,7 +1159,10 @@ class TaskServiceTestStorage extends StorageSyncService {
         return trim((string)$targetFolder, '/');
     }
 
-    public function syncCompletedTask(string $userId, array $task, string $targetSubfolder = ''): array {
+    public function syncCompletedTask(string $userId, array $task, string $targetSubfolder = '', ?callable $onProgress = null): array {
+        for ($report = 0; $report < $this->progressReports; $report++) {
+            $onProgress();
+        }
         $this->syncCalls[] = ['userId' => $userId, 'task' => $task, 'targetFolder' => $targetSubfolder];
         $this->locksDuringSync[] = array_keys($this->locks->held);
         if ($this->syncException !== null) {
@@ -1121,9 +1186,25 @@ class TaskServiceTestStorage extends StorageSyncService {
 class TaskServiceTestLockingProvider implements ILockingProvider {
     public array $acquiredPaths = [];
     public array $held = [];
+    /** @var list<string> Paths locked by another process. */
+    public array $heldElsewhere = [];
+    /** @var list<array{string, int}> */
+    public array $changes = [];
+    public bool $renewalFails = false;
+
+    public function changeLock(string $path, int $targetType): void {
+        if ($this->renewalFails || !isset($this->held[$path]) || $this->held[$path] === $targetType) {
+            throw new LockedException($path);
+        }
+        $this->changes[] = [$path, $targetType];
+        $this->held[$path] = $targetType;
+    }
 
     public function acquireLock(string $path, int $type, ?string $owner = null): void {
         assert(strlen($path) <= 64);
+        if (in_array($path, $this->heldElsewhere, true)) {
+            throw new LockedException($path);
+        }
         $this->acquiredPaths[] = $path;
         $this->held[$path] = $type;
     }

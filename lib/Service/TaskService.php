@@ -13,6 +13,7 @@ use OCP\BackgroundJob\IJobList;
 use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
 use OCP\Lock\ILockingProvider;
+use OCP\Lock\LockedException;
 use Psr\Log\LoggerInterface;
 
 class TaskService {
@@ -21,6 +22,10 @@ class TaskService {
     private const PAUSED_RETRY_DELAY = 315360000;
     /** Delay before re-checking a downloader that could not be reached or verified. */
     private const REFRESH_RETRY_DELAY = 300;
+    /** Delay before retrying an import whose target folder is used by another import. */
+    private const BUSY_FOLDER_DELAY = 60;
+    /** Nextcloud drops locks after an hour by default, which is shorter than large streamed imports. */
+    private const LOCK_RENEWAL_INTERVAL = 60;
 
     public function __construct(
         private DownloaderRegistry $downloaders,
@@ -363,19 +368,26 @@ class TaskService {
                     $this->tasks->updateTask($id, $fields);
                     return;
                 }
+                $targetFolder = $record['target_folder'] ?? '';
+                $folderLock = 'destination:' . $record['user_id'] . ':' . $targetFolder;
                 try {
-                    $this->tasks->updateTask($id, ['import_state' => 'importing', 'import_error' => '']);
                     $task = array_replace($data, [
                         'id' => $id, 'downloader' => $record['downloader'], 'sourceDir' => $record['source_dir'],
                         'backendInstance' => $record['backend_instance'],
                     ]);
-                    $result = $this->locked('destination:' . $record['user_id'] . ':' . ($record['target_folder'] ?? ''),
-                        fn (): array => $this->storage->syncCompletedTask($record['user_id'], $task, $record['target_folder'] ?? ''));
+                    $result = $this->locked($folderLock, function () use ($id, $record, $task, $targetFolder, $folderLock): array {
+                        $this->tasks->updateTask($id, ['import_state' => 'importing', 'import_error' => '']);
+                        return $this->storage->syncCompletedTask($record['user_id'], $task, $targetFolder,
+                            $this->lockRenewal('task:' . $id, $folderLock));
+                    });
                     if (empty($result['synced'])) {
                         throw new \RuntimeException($result['message'] ?? 'Import failed');
                     }
                     $this->tasks->updateTask($id, ['import_state' => 'imported', 'synced' => true,
                         'destination' => $result['destination'] ?? '', 'import_error' => '', 'retry_count' => 0, 'next_attempt' => 0]);
+                } catch (LockedException) {
+                    // Another import into the same folder is running. Waiting for it is not a failure.
+                    $this->tasks->updateTask($id, ['next_attempt' => time() + self::BUSY_FOLDER_DELAY]);
                 } catch (\Throwable $e) {
                     $attempts = (int)$record['retry_count'] + 1;
                     $exhausted = $attempts >= self::MAX_AUTOMATIC_IMPORT_ATTEMPTS;
@@ -390,7 +402,7 @@ class TaskService {
                         ['app' => 'nddownloader_qbit', 'task' => $id, 'attempt' => $attempts]);
                 }
             });
-        } catch (\OCP\Lock\LockedException $e) {
+        } catch (LockedException) {
             // A concurrent request/job owns this task. The timed poll will enqueue it again.
         }
     }
@@ -610,8 +622,32 @@ class TaskService {
         }
     }
 
+    /** Returns a callback that extends the lifetime of held locks at most once per renewal interval. */
+    private function lockRenewal(string ...$keys): \Closure {
+        $renewedAt = 0;
+        return function () use ($keys, &$renewedAt): void {
+            if (time() - $renewedAt < self::LOCK_RENEWAL_INTERVAL) {
+                return;
+            }
+            $renewedAt = time();
+            try {
+                foreach ($keys as $key) {
+                    // Changing a lock restarts its lifetime. While it is shared, others still cannot lock it exclusively.
+                    $this->locks->changeLock($this->lockPath($key), ILockingProvider::LOCK_SHARED);
+                    $this->locks->changeLock($this->lockPath($key), ILockingProvider::LOCK_EXCLUSIVE);
+                }
+            } catch (LockedException) {
+                $this->logger->warning('An import lock expired before it could be renewed', ['app' => 'nddownloader_qbit']);
+            }
+        };
+    }
+
+    private function lockPath(string $key): string {
+        return hash('sha256', 'nddownloader_qbit/' . $key);
+    }
+
     private function locked(string $key, callable $callback): mixed {
-        $path = hash('sha256', 'nddownloader_qbit/' . $key);
+        $path = $this->lockPath($key);
         $this->locks->acquireLock($path, ILockingProvider::LOCK_EXCLUSIVE);
         try {
             return $callback();

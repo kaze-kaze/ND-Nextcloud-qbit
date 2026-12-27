@@ -9,10 +9,12 @@ use OCA\NdDownloaderQbit\Service\StorageSyncService;
 use OCA\NdDownloaderQbit\Tests\Support\InMemoryConfig;
 use OCA\NdDownloaderQbit\Tests\Support\InMemoryCrypto;
 use OCA\NdDownloaderQbit\Tests\Support\InMemoryTaskOwnershipService;
+use OCA\NdDownloaderQbit\Tests\Support\TestLocalStorage;
 use OCA\NdDownloaderQbit\Tests\Support\TestLogger;
 use OCP\Files\File;
 use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
+use OCP\Files\Node;
 use RuntimeException;
 
 class StorageSyncServiceIntegrationTest {
@@ -47,7 +49,8 @@ class StorageSyncServiceIntegrationTest {
 		$sourceLocalDir = $localDir . '/nddownloader_qbit/' . substr(hash('sha256', $userId), 0, 20) . '/' . $taskId;
 		mkdir($sourceLocalDir, 0777, true);
 
-		$config = new DownloaderConfig(new InMemoryConfig(), new InMemoryCrypto());
+		$appConfig = new InMemoryConfig();
+		$config = new DownloaderConfig($appConfig, new InMemoryCrypto());
 		$config->save(['aria2' => [
 			'enabled' => true,
 			'endpoint' => 'http://aria2.invalid:6800/jsonrpc',
@@ -81,6 +84,7 @@ class StorageSyncServiceIntegrationTest {
 		return [
 			'service' => new StorageSyncService($rootFolder, new TestLogger(), $config, $tasks),
 			'config' => $config,
+			'appConfig' => $appConfig,
 			'tasks' => $tasks,
 			'userRoot' => $userRoot,
 			'tempDir' => $tempDir,
@@ -725,6 +729,203 @@ class StorageSyncServiceIntegrationTest {
 			assert($this->vfsFile($fixture['userRoot'], 'chmod.bin')->getContent() === $content);
 		} finally {
 			$fixture['tasks']->onUpdate = null;
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	/** Runs a test against a local Nextcloud data directory, by default next to the staged files. */
+	private function withLocalStorage(string $taskId, callable $test, array $wrappers = [], ?string $dataDir = null): void {
+		$fixture = $this->createFixture(taskId: $taskId);
+		$dataDir ??= $fixture['tempDir'] . '/data';
+		mkdir($dataDir, 0777, true);
+		$storage = new TestLocalStorage($dataDir, $wrappers);
+		Node::$storage = $storage;
+		try {
+			$test($fixture, $storage);
+		} finally {
+			Node::$storage = null;
+			Folder::$freeSpace = -3;
+			$this->removeDirRecursive($dataDir);
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	private function manifest(array $fixture): array {
+		return json_decode($fixture['tasks']->records[$fixture['taskId']]['import_manifest'], true, 512, JSON_THROW_ON_ERROR);
+	}
+
+	public function testLocalStorageImportsWithoutStreamingOrHashing(): void {
+		$this->withLocalStorage('task-clone-1', function (array $fixture, TestLocalStorage $storage): void {
+			$content = random_bytes(300000);
+			$source = $this->writeSource($fixture, 'show/episode.mkv', $content);
+			$this->writeSource($fixture, 'show/empty.nfo', '');
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'show/episode.mkv', strlen($content)),
+				$this->taskFile($fixture, 'show/empty.nfo', 0),
+			], 'show'));
+
+			assert($result['synced'] === true, $result['message'] ?? 'Local import should succeed');
+			$file = $this->vfsFile($fixture['userRoot'], 'show/episode.mkv');
+			assert($file->getContent() === $content);
+			assert($this->vfsFile($fixture['userRoot'], 'show/empty.nfo')->getContent() === '');
+			assert($file->lastPutContentReceivedResource === false, 'Local files must not be streamed through Nextcloud');
+			assert(count($storage->updated) === 2, 'The file cache must learn about directly written files');
+			assert(file_get_contents($source) === $content, 'The source stays available for seeding');
+			foreach ($this->manifest($fixture)['files'] as $entry) {
+				assert($entry['status'] === 'imported');
+				assert($entry['source']['sha256'] === null, 'A clone needs no checksum pass');
+			}
+		});
+	}
+
+	public function testImportedCopyIsIndependentOfTheSource(): void {
+		$this->withLocalStorage('task-clone-independent', function (array $fixture): void {
+			$source = $this->writeSource($fixture, 'file.bin', 'original');
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'file.bin', 8),
+			], 'file.bin'));
+			assert($result['synced'] === true);
+			file_put_contents($source, 'modified');
+			assert($this->vfsFile($fixture['userRoot'], 'file.bin')->getContent() === 'original');
+		});
+	}
+
+	/** Storage that cannot take a direct clone keeps the streamed, checksum-verified copy. */
+	private function assertStreamedImport(array $fixture, TestLocalStorage $storage): void {
+		$this->writeSource($fixture, 'file.bin', 'streamed content');
+		$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+			$this->taskFile($fixture, 'file.bin', 16),
+		], 'file.bin'));
+		assert($result['synced'] === true, $result['message'] ?? 'Streamed import should succeed');
+		$file = $this->vfsFile($fixture['userRoot'], 'file.bin');
+		assert($file->getContent() === 'streamed content');
+		assert($file->lastPutContentReceivedResource === true);
+		assert($storage->updated === []);
+		$entry = array_values($this->manifest($fixture)['files'])[0];
+		assert($entry['source']['sha256'] === hash('sha256', 'streamed content'));
+	}
+
+	public function testEncryptedStorageIsNeverWrittenDirectly(): void {
+		$this->withLocalStorage('task-clone-encrypted', $this->assertStreamedImport(...),
+			['OC\\Files\\Storage\\Wrapper\\Encryption']);
+	}
+
+	public function testStorageOnAnotherDeviceIsStreamed(): void {
+		$shared = '/dev/shm';
+		if (!is_dir($shared) || !is_writable($shared) || stat($shared)['dev'] === stat(sys_get_temp_dir())['dev']) {
+			return;
+		}
+		$this->withLocalStorage('task-clone-device', $this->assertStreamedImport(...), [],
+			$shared . '/nd_storage_' . bin2hex(random_bytes(8)));
+	}
+
+	public function testDirectImportCanBeSwitchedOff(): void {
+		$this->withLocalStorage('task-clone-off', function (array $fixture, TestLocalStorage $storage): void {
+			$fixture['appConfig']->setAppValue('nddownloader_qbit', 'direct_local_import', 'no');
+			$this->assertStreamedImport($fixture, $storage);
+		});
+	}
+
+	public function testDirectImportRespectsTheUserQuota(): void {
+		$this->withLocalStorage('task-clone-quota', function (array $fixture, TestLocalStorage $storage): void {
+			Folder::$freeSpace = 7;
+			$this->writeSource($fixture, 'file.bin', 'too large');
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'file.bin', 9),
+			], 'file.bin'));
+			assert($result['synced'] === false);
+			assert($result['error'] === 'quota_exceeded');
+			assert($fixture['userRoot']->getChildren() === [], 'No partial file may remain');
+			assert($storage->updated === []);
+		});
+	}
+
+	public function testDirectImportRejectsASourceReplacedAfterPlanning(): void {
+		$this->withLocalStorage('task-clone-changed', function (array $fixture): void {
+			$source = $this->writeSource($fixture, 'file.bin', 'planned!');
+			$replaced = false;
+			$fixture['tasks']->onUpdate = static function () use (&$replaced, $source): void {
+				if (!$replaced) {
+					$replaced = true;
+					rename($source, $source . '.old');
+					file_put_contents($source, 'replaced');
+				}
+			};
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'file.bin', 8),
+			], 'file.bin'));
+			assert($replaced);
+			assert($result['synced'] === false);
+			assert($result['error'] === 'source_changed');
+			assert(!$fixture['userRoot']->nodeExists('file.bin'));
+		});
+	}
+
+	public function testSourceChangedWhileCopyingIsNotImported(): void {
+		$fixture = $this->createFixture(taskId: 'task-changed-while-copying');
+		try {
+			$source = $this->writeSource($fixture, 'file.bin', 'planned');
+			File::$duringWrite = static function () use ($source): void {
+				file_put_contents($source, ' and extended', FILE_APPEND);
+			};
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'file.bin', 7),
+			], 'file.bin'));
+			assert($result['synced'] === false);
+			assert($result['error'] === 'source_changed');
+			assert($fixture['userRoot']->getChildren() === []);
+		} finally {
+			File::$duringWrite = null;
+			$this->removeDirRecursive($fixture['tempDir']);
+		}
+	}
+
+	public function testDirectImportResumesAfterEveryInterruption(): void {
+		foreach (['writing', 'written', 'imported'] as $status) {
+			$this->withLocalStorage('task-clone-resume-' . $status, function (array $fixture) use ($status): void {
+				$this->writeSource($fixture, 'pack/a.bin', 'first file');
+				$this->writeSource($fixture, 'pack/b.bin', 'second file');
+				$task = $this->task($fixture, [
+					$this->taskFile($fixture, 'pack/a.bin', 10), $this->taskFile($fixture, 'pack/b.bin', 11),
+				], 'pack');
+				$interrupted = false;
+				$fixture['tasks']->onUpdate = static function (string $taskId, array $fields) use (&$interrupted, $status): void {
+					$files = array_values(json_decode($fields['import_manifest'] ?? '{"files":[]}', true)['files']);
+					if (!$interrupted && ($files[1]['status'] ?? '') === $status) {
+						$interrupted = true;
+						throw new RuntimeException('Simulated interruption');
+					}
+				};
+				$first = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+				assert($interrupted && $first['synced'] === false);
+				$second = $fixture['service']->syncCompletedTask($fixture['userId'], $task);
+				assert($second['synced'] === true, $status . ': ' . ($second['message'] ?? 'retry should succeed'));
+				assert($this->vfsFile($fixture['userRoot'], 'pack/a.bin')->getContent() === 'first file');
+				assert($this->vfsFile($fixture['userRoot'], 'pack/b.bin')->getContent() === 'second file');
+				$folder = $fixture['userRoot']->get('pack');
+				assert($folder instanceof Folder && count($folder->getChildren()) === 2, 'No temporary file may remain');
+			});
+		}
+	}
+
+	public function testImportReportsProgressSoLocksCanBeKeptAlive(): void {
+		$fixture = $this->createFixture(taskId: 'task-keepalive-1');
+		try {
+			$this->writeSource($fixture, 'pack/a.bin', 'first');
+			$this->writeSource($fixture, 'pack/b.bin', 'second');
+			$statuses = [];
+			$result = $fixture['service']->syncCompletedTask($fixture['userId'], $this->task($fixture, [
+				$this->taskFile($fixture, 'pack/a.bin', 5), $this->taskFile($fixture, 'pack/b.bin', 6),
+			], 'pack'), '', function () use (&$statuses, $fixture): void {
+				$raw = $fixture['tasks']->records[$fixture['taskId']]['import_manifest'];
+				$statuses[] = $raw === null ? 'unplanned' : implode(',', array_column(json_decode($raw, true)['files'], 'status'));
+			});
+			assert($result['synced'] === true);
+			// Each long step (checksum, copy, verification) of each file is reported separately.
+			foreach (['planned,planned', 'writing,planned', 'imported,planned', 'imported,writing'] as $expected) {
+				assert(in_array($expected, $statuses, true), $expected . ' missing in ' . implode(' | ', $statuses));
+			}
+		} finally {
 			$this->removeDirRecursive($fixture['tempDir']);
 		}
 	}

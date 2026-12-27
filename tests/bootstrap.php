@@ -88,6 +88,8 @@ namespace OCP\Files {
             protected string $path = '/';
             protected string $internalPath = '';
             protected ?Folder $parent = null;
+            /** Storage shared by every node of a test; null means a storage without local files. */
+            public static ?object $storage = null;
 
             public function __construct(string $path = '/', string $internalPath = '', ?Folder $parent = null) {
                 $this->id = self::$nextId++;
@@ -101,7 +103,8 @@ namespace OCP\Files {
             public function getInternalPath(): string { return $this->internalPath; }
             public function getParent(): ?Folder { return $this->parent; }
             public function getStorage() {
-                return new class {
+                return self::$storage ?? new class {
+                    public function isLocal(): bool { return false; }
                     public function getScanner() {
                         return new class {
                             public function scan(string $path): void {}
@@ -116,6 +119,12 @@ namespace OCP\Files {
         class Folder extends Node {
             /** @var array<string, Node> */
             protected array $children = [];
+            /** Nextcloud reports -3 when neither a quota nor a known limit applies. */
+            public static int|float $freeSpace = -3;
+
+            public function getFreeSpace(): int|float {
+                return self::$freeSpace;
+            }
 
             public function nodeExists(string $path): bool {
                 return isset($this->children[$path]);
@@ -142,6 +151,9 @@ namespace OCP\Files {
                     throw new \RuntimeException("Node already exists: {$path}");
                 }
                 $file = new File($this->childPath($path), $this->childInternalPath($path), $this);
+                if (self::$storage !== null) {
+                    touch(self::$storage->getLocalFile($file->getInternalPath()));
+                }
                 $this->children[$path] = $file;
                 return $file;
             }
@@ -218,8 +230,26 @@ namespace OCP\Files {
         class File extends Node {
             protected string $content = '';
             public static bool $simulatePartialWriteFailure = false;
+            /** Called once in the middle of the next write. */
+            public static mixed $duringWrite = null;
 
             public bool $lastPutContentReceivedResource = false;
+
+            /** With a test storage set, content lives in a real file like on Nextcloud's local storage. */
+            private function diskPath(): ?string {
+                return self::$storage?->getLocalFile($this->internalPath);
+            }
+
+            private function read(): string {
+                return $this->diskPath() === null ? $this->content : (string)file_get_contents($this->diskPath());
+            }
+
+            private function write(string $content): void {
+                $this->content = $content;
+                if ($this->diskPath() !== null) {
+                    file_put_contents($this->diskPath(), $content);
+                }
+            }
 
             public function putContent($content): void {
                 $this->lastPutContentReceivedResource = is_resource($content);
@@ -230,12 +260,16 @@ namespace OCP\Files {
                 if ($bytes === false) {
                     throw new \RuntimeException('Unable to read supplied content stream');
                 }
+                if (self::$duringWrite !== null) {
+                    [$callback, self::$duringWrite] = [self::$duringWrite, null];
+                    $callback();
+                }
                 if (self::$simulatePartialWriteFailure) {
                     self::$simulatePartialWriteFailure = false;
-                    $this->content = substr($bytes, 0, max(1, intdiv(strlen($bytes), 2)));
+                    $this->write(substr($bytes, 0, max(1, intdiv(strlen($bytes), 2))));
                     throw new \RuntimeException('Simulated interruption during VFS write');
                 }
-                $this->content = $bytes;
+                $this->write($bytes);
             }
 
             public function fopen(string $mode) {
@@ -243,13 +277,13 @@ namespace OCP\Files {
                 if ($stream === false) {
                     return false;
                 }
-                fwrite($stream, $this->content);
+                fwrite($stream, $this->read());
                 rewind($stream);
                 return $stream;
             }
 
             public function getSize(): int {
-                return strlen($this->content);
+                return strlen($this->read());
             }
 
             public function move(string $target): Node {
@@ -268,12 +302,19 @@ namespace OCP\Files {
                 $name = basename($target);
                 $oldParent = $this->parent;
                 $oldName = basename($this->path);
+                $oldDiskPath = $this->diskPath();
                 $oldParent->removeChild($oldName);
                 $newParent->addChild($name, $this);
+                if ($oldDiskPath !== null) {
+                    rename($oldDiskPath, $this->diskPath());
+                }
                 return $this;
             }
 
             public function delete(): void {
+                if ($this->diskPath() !== null) {
+                    unlink($this->diskPath());
+                }
                 if ($this->parent !== null) {
                     $this->parent->removeChild(basename($this->path));
                     $this->parent = null;
@@ -281,7 +322,7 @@ namespace OCP\Files {
             }
 
             public function getContent(): string {
-                return $this->content;
+                return $this->read();
             }
         }
     }
@@ -294,6 +335,7 @@ namespace OCP\Lock {
             public const LOCK_EXCLUSIVE = 2;
             public function acquireLock(string $path, int $type): void;
             public function releaseLock(string $path, int $type): void;
+            public function changeLock(string $path, int $targetType): void;
         }
     }
 
@@ -435,6 +477,38 @@ namespace OCA\NdDownloaderQbit\Tests\Support {
 
         private function write(string $level, mixed $message, array $context): void {
             $this->records[] = ['level' => $level, 'message' => (string)$message, 'context' => $context];
+        }
+    }
+
+    /** Local Nextcloud storage backed by a real directory. */
+    final class TestLocalStorage {
+        /** @var list<string> Internal paths whose file cache entry was refreshed. */
+        public array $updated = [];
+
+        public function __construct(private string $root, private array $wrappers = []) {
+        }
+
+        public function isLocal(): bool {
+            return true;
+        }
+
+        public function instanceOfStorage(string $class): bool {
+            return in_array(ltrim($class, '\\'), $this->wrappers, true);
+        }
+
+        public function getLocalFile(string $internalPath): string {
+            return $this->root . '/' . str_replace('/', '__', $internalPath);
+        }
+
+        public function getUpdater(): object {
+            return new class($this) {
+                public function __construct(private TestLocalStorage $storage) {
+                }
+
+                public function update(string $path, ?int $time = null): void {
+                    $this->storage->updated[] = $path;
+                }
+            };
         }
     }
 
